@@ -125,16 +125,49 @@ Future<T> _net<T>(Future<T> f, String what) =>
 /// bound). Storage uploads are different — their timeout cancels the transfer.
 bool _isQueuedFirestoreTimeout(Object e) => e is TimeoutException;
 
-/// The URL Firebase Storage serves [storagePath] at once the object's custom
-/// metadata carries [token] under `firebaseStorageDownloadTokens` — the same
-/// URL the SDK's getDownloadURL() would hand back. Built locally because
-/// getDownloadURL() is a READ, and the Storage rules only grant reads to a
-/// signed-in participant: a phone whose Firebase session has lapsed (963177422,
-/// 2026-11-12 → 11-25: 1,900 screenshots reached Storage, not one event doc
-/// was written) must still be able to finish its uploads. Pure; unit-tested.
-String firebaseDownloadUrl(String bucket, String storagePath, String token) =>
+/// The canonical URL Firebase Storage serves [storagePath] at — with [token]
+/// it is exactly what getDownloadURL() hands back; without one it is the same
+/// object, readable only by whoever the rules allow (the backend and the hourly
+/// Cloud Functions read by path through the Admin SDK and never need it).
+///
+/// Why this exists: getDownloadURL() is a READ, and the Storage rules only
+/// grant reads to a signed-in participant, so a phone whose Firebase session
+/// has lapsed can upload but never learn the URL (963177422, 2026-11-12 →
+/// 11-25: 1,900 screenshots reached Storage, not one event doc was written).
+/// 1.0.29 tried to mint the token on the phone and send it as custom
+/// metadata — Storage rejects that with HTTP 400 "Not allowed to set custom
+/// metadata for firebaseStorageDownloadTokens", which stopped EVERY screenshot
+/// and HTML upload on every 1.0.29 phone for five days (2026-11-25 → 11-30).
+/// The token is therefore never set by the app: see [resolveDownloadUrl].
+/// Pure; unit-tested.
+String firebaseDownloadUrl(String bucket, String storagePath, [String? token]) =>
     'https://firebasestorage.googleapis.com/v0/b/$bucket/o/'
-    '${Uri.encodeComponent(storagePath)}?alt=media&token=$token';
+    '${Uri.encodeComponent(storagePath)}?alt=media'
+    '${token == null || token.isEmpty ? '' : '&token=$token'}';
+
+/// The URL to record for an object the phone just uploaded.
+///
+/// Signed in: ask Storage for the real tokened URL (one read, as before
+/// 1.0.29 — this is what every phone with a live session has always done).
+/// Signed out, or the read fails: fall back to the token-less canonical URL
+/// instead of failing the upload. The event document still carries the
+/// durable `screenshotStoragePath`; within ~1–2 h the hourly JXL conversion
+/// mints a token server-side and repoints the document at the dashboard proxy,
+/// so the image appears on the dashboard then. Exports read by path and are
+/// unaffected. The screenshot itself is never lost or re-uploaded either way.
+Future<String> resolveDownloadUrl(String bucket, String storagePath,
+    {required Future<String> Function() fetchTokenedUrl,
+    bool Function() signedIn = firebaseSignedIn,
+    Duration timeout = const Duration(seconds: 10)}) async {
+  if (signedIn()) {
+    try {
+      return await fetchTokenedUrl().timeout(timeout);
+    } catch (e) {
+      print('[UploadService] getDownloadURL failed for $storagePath, recording path-only URL: $e');
+    }
+  }
+  return firebaseDownloadUrl(bucket, storagePath);
+}
 
 /// Whether this process holds a Firebase Auth session (enrollment-link sign-in).
 /// Only the Storage READ rules depend on it; reported in the diagnostics events
@@ -536,13 +569,12 @@ class UploadService {
       // Upload with metadata. Screenshots are immutable — long cache lifetime
       // lets dashboard browsers cache them, cutting repeat-view egress.
       //
-      // The download token is minted HERE and stored with the object, so the
-      // URL is known without a getDownloadURL() round trip. That call is a
-      // read, which the rules allow only to a signed-in participant — one
-      // phone whose session lapsed uploaded ~1,900 screenshots that never got
-      // an event document because this step failed every time (963177422,
-      // 2026-11-12 → 11-25). Firebase treats this metadata key as the token.
-      final token = const Uuid().v4();
+      // NEVER put `firebaseStorageDownloadTokens` in customMetadata: Storage
+      // answers HTTP 400 "Not allowed to set custom metadata for
+      // firebaseStorageDownloadTokens" and the whole upload fails. 1.0.29 did
+      // exactly that and no 1.0.29 phone uploaded a single screenshot or HTML
+      // page for five days (2026-11-25 → 11-30). The URL is resolved after the
+      // upload by resolveDownloadUrl, which copes with a signed-out phone.
       final metadata = SettableMetadata(
         contentType: 'image/jpeg',
         cacheControl: 'private, max-age=31536000, immutable',
@@ -551,7 +583,6 @@ class UploadService {
           'sessionId': event.sessionId,
           'participantId': event.participantId,
           'timestamp': event.timestamp.toIso8601String(),
-          'firebaseStorageDownloadTokens': token,
         },
       );
 
@@ -561,7 +592,8 @@ class UploadService {
       // move for 10 s, or after a 3-minute hard cap.
       final snapshot = await awaitUploadWithStallGuard(uploadTask, 'Screenshot upload');
 
-      final downloadUrl = firebaseDownloadUrl(snapshot.ref.bucket, storagePath, token);
+      final downloadUrl = await resolveDownloadUrl(snapshot.ref.bucket, storagePath,
+          fetchTokenedUrl: ref.getDownloadURL);
       _totalBytesUploaded += snapshot.totalBytes;
       _cacheUploadUrl(storagePath, downloadUrl);
       _pendingLocalDeletes[filePath] = true;
@@ -1038,21 +1070,18 @@ class UploadService {
     final storagePath = 'html/${capture.participantId}/${capture.sessionId}/$filename';
 
     final ref = _storage.ref().child(storagePath);
-    final htmlToken = const Uuid().v4();
     final isGzipped = capture.filePath.endsWith('.gz');
     final metadata = SettableMetadata(
       contentType: isGzipped ? 'application/gzip' : 'text/html',
       contentEncoding: isGzipped ? 'gzip' : null,
       cacheControl: 'private, max-age=31536000, immutable',
+      // No `firebaseStorageDownloadTokens` here — Storage rejects the upload
+      // with HTTP 400 if the app sets it (see firebaseDownloadUrl).
       customMetadata: {
         'eventId': capture.eventId,
         'sessionId': capture.sessionId,
         'participantId': capture.participantId,
         'htmlHash': capture.htmlHash,
-        // Minted locally — see firebaseDownloadUrl. Nothing downstream needs
-        // this URL (the dashboard signs URLs from storagePath), but a
-        // signed-out phone used to leave html.storageUrl null.
-        'firebaseStorageDownloadTokens': htmlToken,
       },
     );
 
@@ -1060,7 +1089,10 @@ class UploadService {
     // Stall-based, not a fixed 30 s: a slow link that is still moving bytes
     // gets to finish; a stuck transfer is cut after 10 s without progress.
     final snapshot = await awaitUploadWithStallGuard(uploadTask, 'HTML upload');
-    final String? downloadUrl = firebaseDownloadUrl(snapshot.ref.bucket, storagePath, htmlToken);
+    // Path-only URL, no read: nothing downstream needs a tokened URL for HTML
+    // (the dashboard and the hourly brotli transcode go by html.storagePath,
+    // and the transcode mints a token server-side when it rewrites the URL).
+    final String? downloadUrl = firebaseDownloadUrl(snapshot.ref.bucket, storagePath);
 
     // Record the upload on the event document. A timed-out write is already
     // in the SDK's durable queue and WILL land (see _isQueuedFirestoreTimeout);
