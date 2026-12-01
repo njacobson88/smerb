@@ -156,6 +156,9 @@ const OverallScreen = ({ goToParticipantView, goToDayView, setParticipantList, g
   const [pagination, setPagination] = useState({ total: 0, total_pages: 1, page_size: 25 });
   const [testCount, setTestCount] = useState(0);
   const [realCount, setRealCount] = useState(null);
+  // Study-wide figures over EVERY real participant (all pages), from the backend.
+  // Summing the 25 rows on the current page undercounted once enrollment passed 25.
+  const [summary, setSummary] = useState(null);
   const [cacheInfo, setCacheInfo] = useState({ fromCache: false, refreshedAt: null, message: null });
   const [refreshingCache, setRefreshingCache] = useState(false);
   const [cacheMessage, setCacheMessage] = useState(null);
@@ -277,6 +280,7 @@ const OverallScreen = ({ goToParticipantView, goToDayView, setParticipantList, g
         setTestCount(data.test_participant_count || 0);
         setRealCount(data.real_participant_count ?? null);
       }
+      setSummary(data.summary || null);
       if (data.cache) {
         setCacheInfo(data.cache);
       }
@@ -366,9 +370,13 @@ const OverallScreen = ({ goToParticipantView, goToDayView, setParticipantList, g
   // Test accounts are shown in the roster (pinned to the bottom) but must never
   // affect the study-wide figures.
   const realParticipants = participants.filter(p => !p.is_test_participant);
-  const avgCompliance = realParticipants.length > 0
+  const pageAvgCompliance = realParticipants.length > 0
     ? Math.round(realParticipants.reduce((sum, p) => sum + (p.overallCompliance || 0), 0) / realParticipants.length)
     : 0;
+  const avgCompliance = summary ? summary.avgCompliance : pageAvgCompliance;
+  const weekScreenshots = summary
+    ? summary.weeklyScreenshots
+    : realParticipants.reduce((sum, p) => sum + (p.weeklyScreenshots || 0), 0);
 
   const { startDate: displayStart, endDate: displayEnd } = getWeekDateRange(weekOffset);
 
@@ -453,8 +461,13 @@ const OverallScreen = ({ goToParticipantView, goToDayView, setParticipantList, g
         <div className="bg-white rounded-lg shadow p-4">
           <div className="text-sm text-gray-500">Week Screenshots</div>
           <div className="text-2xl font-bold text-gray-800">
-            {realParticipants.reduce((sum, p) => sum + (p.weeklyScreenshots || 0), 0).toLocaleString()}
+            {weekScreenshots.toLocaleString()}
           </div>
+          {summary && (
+            <div className="text-xs text-gray-400 mt-1">
+              {summary.participantsWithData} of {realCount ?? '?'} participants with screenshots this week
+            </div>
+          )}
         </div>
       </div>
 

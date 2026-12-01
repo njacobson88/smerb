@@ -935,14 +935,21 @@ def get_all_participant_ids(enrolled_only: bool = True, use_cache: bool = False)
             for doc in db.collection(collection_name).stream():
                 merged[doc.id] = _merge_participant_docs(merged.get(doc.id), doc.to_dict() or {})
 
-    participants_info = [
-        {
-            "id": doc_id,
-            "data": data,
-            "enrolledAt": data.get("enrolledAt") or data.get("lastEnrolledAt"),
-        }
-        for doc_id, data in merged.items()
-    ]
+    # Deterministic order. `merged` is filled by iterating a set of IDs, whose
+    # order differs per process (hash randomisation): anything that slices this
+    # list — pagination — would otherwise show a different subset per Cloud Run
+    # instance (overview history, 2026-12-01).
+    participants_info = sorted(
+        (
+            {
+                "id": doc_id,
+                "data": data,
+                "enrolledAt": data.get("enrolledAt") or data.get("lastEnrolledAt"),
+            }
+            for doc_id, data in merged.items()
+        ),
+        key=lambda p: str(p["id"]),
+    )
 
     if enrolled_only and use_cache:
         _ROSTER_CACHE["value"] = participants_info
@@ -2018,6 +2025,99 @@ def get_participants(request: Request, user: dict = Depends(verify_firebase_toke
         raise HTTPException(status_code=500, detail=str(e))
 
 
+_EMPTY_OVERVIEW_DAY = {
+    "screenshots": 0, "ocr_chars": 0, "checkins": 0, "safety_alerts": 0,
+    "reddit": 0, "twitter": 0, "crisis_indicated": False,
+}
+
+
+def overview_days_from_summary(days: dict, start_date: str, end_date: str) -> list:
+    """One dailyStatus row per calendar day of the range, from a participant's
+    per-day summary cache (dashboard_cache/summary_{pid}.days). Days the cache
+    has no entry for are zero rows, exactly as the live computation renders
+    them, so a week with no data still shows seven cells."""
+    rows = []
+    current = datetime.strptime(start_date, "%Y-%m-%d")
+    last = datetime.strptime(end_date, "%Y-%m-%d")
+    while current <= last:
+        date_str = current.strftime("%Y-%m-%d")
+        day = (days or {}).get(date_str) or {}
+        rows.append({
+            "date": date_str,
+            **{k: day.get(k, v) for k, v in _EMPTY_OVERVIEW_DAY.items()},
+        })
+        current += timedelta(days=1)
+    return rows
+
+
+def finish_overview_page(results: list, sort_by: str, sort_dir: str,
+                         page: int, page_size: int, cache_info: dict) -> dict:
+    """Shared tail of /api/overall_status for BOTH the cached and the historical
+    path: pull test accounts out of the ranking, sort the FULL roster, then
+    paginate. The historical path used to paginate the raw roster first
+    (2026-12-01): a week in the past showed whichever ~25 participants Python's
+    set iteration happened to put first — a different subset per Cloud Run
+    instance — so the same week's totals changed on reload and never summed to
+    the real figure.
+    """
+    _sort_fields = {
+        "compliance": "overallCompliance",
+        "reddit": "weeklyReddit",
+        "twitter": "weeklyTwitter",
+        "id": "id",
+    }
+    # Test accounts (staff devices, pilots, QA) are pulled OUT of the roster
+    # before sorting, paginating and averaging. Leaving them in dragged
+    # study-wide compliance down and made "Total Participants" count people who
+    # are not in the study. They are returned separately so they stay visible
+    # rather than silently vanishing.
+    test_results = [r for r in results if r.get("is_test_participant")]
+    real_results = [r for r in results if not r.get("is_test_participant")]
+
+    _field = _sort_fields.get(sort_by, "overallCompliance")
+    _reverse = (sort_dir or "desc").lower() != "asc"
+    if _field == "id":
+        real_results.sort(key=lambda r: str(r.get("id", "")), reverse=_reverse)
+    else:
+        real_results.sort(key=lambda r: r.get(_field) or 0, reverse=_reverse)
+
+    # Test accounts are sorted to the very BOTTOM of the roster rather than
+    # hidden — they stay inspectable, just visibly separated and never mixed
+    # into the ranking of real participants.
+    test_results.sort(key=lambda r: str(r.get("id", "")))
+    ordered = real_results + test_results
+
+    total_participants = len(ordered)
+    start_idx = (page - 1) * page_size
+    end_idx = start_idx + page_size
+    # Study-wide figures over EVERY real participant, not just the 25 on this
+    # page: with more than 25 enrolled, the summary tiles computed client-side
+    # from the page silently undercounted (2026-12-01).
+    screenshots_total = sum(int(r.get("weeklyScreenshots") or 0) for r in real_results)
+    avg_compliance = (
+        round(sum(int(r.get("overallCompliance") or 0) for r in real_results) / len(real_results))
+        if real_results else 0
+    )
+    return {
+        "participants": ordered[start_idx:end_idx],
+        "test_participant_count": len(test_results),
+        "real_participant_count": len(real_results),
+        "summary": {
+            "weeklyScreenshots": screenshots_total,
+            "weeklyCheckins": sum(int(r.get("weeklyCheckins") or 0) for r in real_results),
+            "avgCompliance": avg_compliance,
+            "participantsWithData": sum(1 for r in real_results if int(r.get("weeklyScreenshots") or 0) > 0),
+        },
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total": total_participants,
+            "total_pages": (total_participants + page_size - 1) // page_size,
+        },
+        "cache": cache_info,
+    }
+
+
 @app.get("/api/overall_status")
 @limiter.limit("30/minute")
 def get_overall_status(
@@ -2155,101 +2255,64 @@ def get_overall_status(
             # Sort the FULL result set BEFORE paginating, so e.g. "lowest
             # compliance first" surfaces the genuinely lowest participants across
             # all pages — not just a reordering of the current 25-row page.
-            _sort_fields = {
-                "compliance": "overallCompliance",
-                "reddit": "weeklyReddit",
-                "twitter": "weeklyTwitter",
-                "id": "id",
-            }
-            # Test accounts (staff devices, pilots, QA) are pulled OUT of the
-            # roster before sorting, paginating and averaging. Leaving them in
-            # dragged study-wide compliance down and made "Total Participants"
-            # count people who are not in the study. They are returned
-            # separately so they stay visible rather than silently vanishing.
-            test_results = [r for r in results if r.get("is_test_participant")]
-            results = [r for r in results if not r.get("is_test_participant")]
+            return finish_overview_page(results, sort_by, sort_dir, page, page_size, {
+                "fromCache": True,
+                "refreshedAt": (refreshed_at.isoformat() + "Z") if refreshed_at else None,
+            })
 
-            _field = _sort_fields.get(sort_by, "overallCompliance")
-            _reverse = (sort_dir or "desc").lower() != "asc"
-            if _field == "id":
-                results.sort(key=lambda r: str(r.get("id", "")), reverse=_reverse)
-            else:
-                results.sort(key=lambda r: r.get(_field) or 0, reverse=_reverse)
-
-            # Test accounts are sorted to the very BOTTOM of the roster rather
-            # than hidden — they stay inspectable, just visibly separated and
-            # never mixed into the ranking of real participants.
-            test_results.sort(key=lambda r: str(r.get("id", "")))
-            real_count = len(results)
-            results = results + test_results
-
-            # Paginate results
-            total_participants = len(results)
-            start_idx = (page - 1) * page_size
-            end_idx = start_idx + page_size
-            paginated_results = results[start_idx:end_idx]
-
-            return {
-                "participants": paginated_results,
-                "test_participant_count": len(test_results),
-                "real_participant_count": real_count,
-                "pagination": {
-                    "page": page,
-                    "page_size": page_size,
-                    "total": total_participants,
-                    "total_pages": (total_participants + page_size - 1) // page_size,
-                },
-                "cache": {
-                    "fromCache": True,
-                    "refreshedAt": (refreshed_at.isoformat() + "Z") if refreshed_at else None,
-                }
-            }
-
-        # Cache miss, or a range the cache does not cover - compute live
+        # Cache miss, or a range the cache does not cover.
         if not cache_data:
             logger.warning("Cache miss for overall_status - computing live")
 
-        # Fall back to live computation (same as before but simplified)
-        participants_info = get_all_participant_ids(enrolled_only=True)
-        total_participants = len(participants_info)
-
-        start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
-        paginated_participants = participants_info[start_idx:end_idx]
+        # Historical range. Every participant's per-day totals already live in
+        # the hourly per-participant summary cache (dashboard_cache/summary_{pid},
+        # the same source the participant pages read), so a week in the past
+        # costs one document read per participant — cheap enough to build the
+        # WHOLE roster and then sort + paginate it like the cached path above.
+        # A participant whose summary cache does not yet reach the end of the
+        # range (newly enrolled, or a range touching the live tail) is computed
+        # from events as before. Health badges describe the device NOW, not the
+        # week being viewed, so they come from the current cache row.
+        roster = get_all_participant_ids(enrolled_only=True, use_cache=True)
+        cached_by_id = {
+            p.get("id"): p for p in (cache_data or {}).get("participants", []) if p.get("id")
+        }
+        summary_by_id = {}
+        summary_refs = [_summary_cache_ref(p_info["id"]) for p_info in roster]
+        if summary_refs:
+            for snapshot in _get_all_in_batches(summary_refs):
+                if snapshot is not None and snapshot.exists:
+                    summary_by_id[snapshot.id[len("summary_"):]] = snapshot.to_dict() or {}
 
         results = []
-        for p_info in paginated_participants:
+        computed_live = 0
+        for p_info in roster:
             pid = p_info["id"]
+            p_data = p_info.get("data") or {}
             # Honour a researcher-set study start date; fall back to enrolment.
-            study_start = resolve_study_start(p_info.get("data"), start_dt)
+            study_start = resolve_study_start(p_data, start_dt)
 
-            # Use the helper function for computing stats
-            daily_status = compute_participant_stats(pid, start_dt, end_dt)
-            html_meta = daily_status.pop("_html", {})   # not a day; see compute_participant_stats
+            summary = summary_by_id.get(pid)
+            if summary and (summary.get("throughDate") or "") >= end_date:
+                daily_list = overview_days_from_summary(summary.get("days"), start_date, end_date)
+            else:
+                computed_live += 1
+                daily_status = compute_participant_stats(pid, start_dt, end_dt)
+                daily_status.pop("_html", None)   # not a day; see compute_participant_stats
+                daily_list = overview_days_from_summary(daily_status, start_date, end_date)
 
-            # Calculate totals
-            total_screenshots = sum(d.get("screenshots", 0) for d in daily_status.values())
-            total_checkins = sum(d.get("checkins", 0) for d in daily_status.values())
-            total_reddit = sum(d.get("reddit", 0) for d in daily_status.values())
-            total_twitter = sum(d.get("twitter", 0) for d in daily_status.values())
-            days_count = max(1, len(daily_status))
-
-            # Build daily status list
-            daily_list = []
-            current = start_dt
-            while current <= end_dt:
-                date_str = current.strftime("%Y-%m-%d")
-                day_data = daily_status.get(date_str, {
-                    "screenshots": 0, "ocr_chars": 0, "checkins": 0, "safety_alerts": 0,
-                    "reddit": 0, "twitter": 0, "crisis_indicated": False
-                })
-                daily_list.append({"date": date_str, **day_data})
-                current += timedelta(days=1)
+            # Calculate totals over the days that have any data (same
+            # denominator the cached path uses for compliance).
+            total_screenshots = sum(d.get("screenshots", 0) for d in daily_list)
+            total_checkins = sum(d.get("checkins", 0) for d in daily_list)
+            total_reddit = sum(d.get("reddit", 0) for d in daily_list)
+            total_twitter = sum(d.get("twitter", 0) for d in daily_list)
+            days_count = max(1, len(daily_list))
+            cached = cached_by_id.get(pid) or {}
 
             # Calculate if participant is active
             # First check for manual override
-            p_data = p_info.get("data", {})
-            manual_status = p_data.get("manualActiveStatus") if p_data else None
+            manual_status = p_data.get("manualActiveStatus")
 
             if manual_status is not None:
                 is_active = manual_status
@@ -2272,50 +2335,39 @@ def get_overall_status(
                 "overallCompliance": min(100, int((total_checkins / (days_count * config.EMA_PROMPTS_PER_DAY)) * 100)) if days_count > 0 else 0,
                 # Surfaces a dashboard warning when a device's local capture is
                 # paused on a full cache (data-loss risk; usually a long offline gap).
-                "captureDiskPaused": (p_info.get("data") or {}).get("captureDiskPaused", False),
-                "captureDiskUsageMb": (p_info.get("data") or {}).get("captureDiskUsageMb"),
-                # Same HTML health fields as the cached path (this live path
-                # serves ranges older than the 14-day cache).
-                "lastScreenshotAt": html_meta.get("lastScreenshotAt"),
-                "lastHtmlCaptureAt": html_meta.get("lastHtmlCaptureAt"),
-                "htmlCaptures": html_meta.get("htmlCaptures", 0),
-                "htmlDroppedForSpace": html_meta.get("htmlDropped", 0),
-                "htmlUnsyncable": html_meta.get("htmlUnsyncable", 0),
-                "htmlLastFailure": html_meta.get("htmlLastFailure"),
-                "lastScreenshotImageAt": html_meta.get("lastScreenshotImageAt"),
-                "screenshotsWithoutImage": html_meta.get("screenshotsWithoutImage", 0),
-                "screenshotLastFailure": html_meta.get("screenshotLastFailure"),
-                "is_test_participant": bool((p_info.get("data") or {}).get("isTestParticipant")),
-                "app_version": (p_info.get("data") or {}).get("appVersion"),
-                "app_build_number": (p_info.get("data") or {}).get("appBuildNumber"),
-                "si_trend": _si_trend_compact(pid),
+                "captureDiskPaused": p_data.get("captureDiskPaused", False),
+                "captureDiskUsageMb": p_data.get("captureDiskUsageMb"),
+                # Device health is about now, not the week on screen: the same
+                # cache-row fields the current-week view shows.
+                "lastScreenshotAt": cached.get("lastScreenshotAt"),
+                "lastHtmlCaptureAt": cached.get("lastHtmlCaptureAt"),
+                "htmlCaptures": cached.get("htmlCaptures", 0),
+                "htmlDroppedForSpace": cached.get("htmlDroppedForSpace", 0),
+                "htmlUnsyncable": cached.get("htmlUnsyncable", 0),
+                "htmlLastFailure": cached.get("htmlLastFailure"),
+                "lastScreenshotImageAt": cached.get("lastScreenshotImageAt"),
+                "screenshotsWithoutImage": cached.get("screenshotsWithoutImage", 0),
+                "screenshotLastFailure": cached.get("screenshotLastFailure"),
+                "is_test_participant": bool(p_data.get("isTestParticipant")),
+                "app_version": p_data.get("appVersion"),
+                "app_build_number": p_data.get("appBuildNumber"),
+                "si_trend": cached.get("si_trend") or {"status": "insufficient"},
+                "awaitingStats": pid not in cached_by_id,
             })
 
-        # Same exclusion as the cached path above.
-        _live_test = [r for r in results if r.get("is_test_participant")]
-        results = [r for r in results if not r.get("is_test_participant")]
-        _live_real = len(results)
-        _live_test.sort(key=lambda r: str(r.get("id", "")))
-        results = results + _live_test          # test accounts pinned to the bottom
-        total_participants = len(results)
+        if computed_live:
+            logger.info(
+                f"overall_status {start_date}..{end_date}: {len(results)} participants from the "
+                f"summary cache, {computed_live} computed from events")
 
-        return {
-            "participants": results,
-            "test_participant_count": len(_live_test),
-            "real_participant_count": _live_real,
-            "pagination": {
-                "page": page,
-                "page_size": page_size,
-                "total": total_participants,
-                "total_pages": (total_participants + page_size - 1) // page_size,
-            },
-            "cache": {
-                "fromCache": False,
-                "message": ("Historical range — computed live (the cache covers "
-                            f"{cache_data.get('startDate')} to {cache_data.get('endDate')})."
-                            if cache_data else "Cache not available. Admin should run refresh."),
-            }
-        }
+        # Same exclusion, ordering and pagination as the cached path above.
+        return finish_overview_page(results, sort_by, sort_dir, page, page_size, {
+            "fromCache": False,
+            "message": ("Historical range — per-day totals from the hourly per-participant cache "
+                        f"(the overview cache covers {cache_data.get('startDate')} to "
+                        f"{cache_data.get('endDate')})."
+                        if cache_data else "Cache not available. Admin should run refresh."),
+        })
 
     except Exception as e:
         logger.error(f"Failed to get overall status: {e}", exc_info=True)
