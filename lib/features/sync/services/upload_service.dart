@@ -433,8 +433,14 @@ class UploadService {
         throw Exception('Screenshot upload failed for event ${event.id} — file missing or upload error');
       }
 
-      // Get OCR result if available
-      final ocrResult = await database.getOcrResultForEvent(event.id);
+      // Get OCR result if available. An event with MORE than one row used to
+      // throw here (Drift getSingleOrNull), after the image had already been
+      // uploaded — so the same screenshot was re-sent on every retry and its
+      // document never reached Firestore (7 phones, 2026-12-03). Pick one row
+      // and record the duplicate once so the cause can be found from the field.
+      final ocrRows = await database.getOcrResultsForEvent(event.id);
+      if (ocrRows.length > 1) await _recordDuplicateOcrRows(event, eventData, ocrRows);
+      final ocrResult = AppDatabase.preferredOcrResult(ocrRows);
       if (ocrResult != null) {
         ocrData = {
           'extractedText': ocrResult.extractedText,
@@ -954,6 +960,50 @@ class UploadService {
       print('[UploadService] Recorded screenshot_upload_failed: $failedThisBatch/$attempted, last: $err');
     } catch (e) {
       print('[UploadService] could not record screenshot_upload_failed: $e');
+    }
+  }
+
+  /// Event ids already reported this session (one diagnostic per event).
+  final Set<String> _duplicateOcrReported = <String>{};
+
+  /// Diagnostic: an event with several ocr_results rows. What the rows look
+  /// like (same second → two OCR passes raced; days apart → re-OCR after the
+  /// first row was pruned; one empty placeholder + one real → the deferral
+  /// path) tells us how they came to exist. Local insert; uploaded with the
+  /// next event batch.
+  Future<void> _recordDuplicateOcrRows(
+      Event event, Map<String, dynamic> eventData, List<OcrResult> rows) async {
+    if (!_duplicateOcrReported.add(event.id)) return;
+    try {
+      await database.insertEvent(EventsCompanion(
+        id: Value(const Uuid().v4()),
+        sessionId: const Value('system'),
+        participantId: Value(event.participantId),
+        eventType: const Value('ocr_duplicate_rows'),
+        timestamp: Value(DateTime.now()),
+        platform: const Value('system'),
+        data: Value(jsonEncode({
+          'eventId': event.id,
+          'eventTimestamp': event.timestamp.toIso8601String(),
+          'eventSynced': event.synced,
+          'eventRetryCount': event.syncRetryCount,
+          'dedupOfEventId': eventData['dedupOfEventId'],
+          'rowCount': rows.length,
+          'rows': rows
+              .map((r) => {
+                    'id': r.id,
+                    'processedAt': r.processedAt.toIso8601String(),
+                    'processingTimeMs': r.processingTimeMs,
+                    'wordCount': r.wordCount,
+                    'textLength': r.extractedText.length,
+                    'synced': r.synced,
+                  })
+              .toList(),
+        })),
+      ));
+      print('[UploadService] Recorded ocr_duplicate_rows for ${event.id}: ${rows.length} rows');
+    } catch (e) {
+      print('[UploadService] could not record ocr_duplicate_rows: $e');
     }
   }
 

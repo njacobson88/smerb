@@ -353,15 +353,65 @@ class AppDatabase extends _$AppDatabase {
   // OCR RESULTS QUERIES
   // ==========================================================================
 
-  /// Insert a new OCR result
-  Future<int> insertOcrResult(OcrResultsCompanion result) {
-    return into(ocrResults).insert(result);
+  /// Insert a new OCR result — at most ONE row per event.
+  ///
+  /// 2026-12-03: seven phones (Android and iOS, app 1.0.30) had two ocr_results
+  /// rows for some screenshot events. The upload path read the row with
+  /// getSingleOrNull(), which throws Drift's "Expected exactly one result, but
+  /// found more than one!" — so every upload of those screenshots failed, the
+  /// image was re-sent on each retry and the event document never reached
+  /// Firestore. Nothing in the current code should insert twice for one event;
+  /// until the cause is known the table is kept single-row here: a second
+  /// result upgrades the existing row in place when it adds text, otherwise it
+  /// is dropped.
+  Future<int> insertOcrResult(OcrResultsCompanion result) async {
+    final eventId = result.eventId.present ? result.eventId.value : null;
+    if (eventId == null) return into(ocrResults).insert(result);
+    final existing = await getOcrResultsForEvent(eventId);
+    if (existing.isEmpty) return into(ocrResults).insert(result);
+    final keep = preferredOcrResult(existing)!;
+    final newText = result.extractedText.present ? result.extractedText.value : '';
+    if (newText.isNotEmpty && keep.extractedText.isEmpty) {
+      await (update(ocrResults)..where((o) => o.id.equals(keep.id))).write(OcrResultsCompanion(
+        extractedText: result.extractedText,
+        wordCount: result.wordCount,
+        processingTimeMs: result.processingTimeMs,
+        processedAt: Value(DateTime.now()),
+        synced: const Value(false),
+      ));
+    }
+    print('[Database] ocr_results already has ${existing.length} row(s) for event $eventId — not inserting another');
+    return 0;
   }
 
-  /// Get OCR result for an event
-  Future<OcrResult?> getOcrResultForEvent(String eventId) {
-    return (select(ocrResults)..where((o) => o.eventId.equals(eventId)))
-        .getSingleOrNull();
+  /// Every OCR row for an event (expected: one; see [insertOcrResult]).
+  Future<List<OcrResult>> getOcrResultsForEvent(String eventId) {
+    return (select(ocrResults)..where((o) => o.eventId.equals(eventId))).get();
+  }
+
+  /// Get OCR result for an event. Never throws on duplicates: when an event
+  /// has several rows the one with recognised text wins (see
+  /// [preferredOcrResult]).
+  Future<OcrResult?> getOcrResultForEvent(String eventId) async {
+    return preferredOcrResult(await getOcrResultsForEvent(eventId));
+  }
+
+  /// Pure: the row an upload should carry when an event has more than one.
+  /// Real recognition (processingTimeMs >= 0) beats the -1 "not recognised"
+  /// placeholder, more text beats less, then the most recently processed.
+  static OcrResult? preferredOcrResult(List<OcrResult> rows) {
+    if (rows.isEmpty) return null;
+    final sorted = List<OcrResult>.of(rows)
+      ..sort((a, b) {
+        final aReal = (a.processingTimeMs ?? 0) >= 0 ? 1 : 0;
+        final bReal = (b.processingTimeMs ?? 0) >= 0 ? 1 : 0;
+        if (aReal != bReal) return bReal - aReal;
+        if (a.extractedText.length != b.extractedText.length) {
+          return b.extractedText.length - a.extractedText.length;
+        }
+        return b.processedAt.compareTo(a.processedAt);
+      });
+    return sorted.first;
   }
 
   /// Get count of unsynced events (efficient — no row loading)
