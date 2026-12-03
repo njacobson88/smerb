@@ -1469,6 +1469,12 @@ def compute_participant_stats(participant_id: str, start_dt: datetime, end_dt: d
         # page-capture step); the overview shows the latest reason.
         "data.lastError", "data.reason", "data.errorKinds", "data.pendingHtml",
         "data.htmlFailures", "data.htmlChanged", "data.screenshotsSaved",
+        # Screenshot-image health (badge added 2026-11-25). These were missing
+        # from the projection until 2026-12-03, so every screenshot event looked
+        # image-less and the "screenshots not uploading" badge showed on every
+        # active phone (25 of 31) even while images were arriving normally.
+        "screenshotUrl", "screenshotStoragePath",
+        "data.pendingEvents", "data.stuckEvents", "data.signedIn",
     ])
 
     events = list(events_query.stream())
