@@ -5,6 +5,9 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { AlertTriangle, FileText, RefreshCw, Send, Shield, Activity, ClipboardList, MessageCircleQuestion } from 'lucide-react';
 import { API_BASE_URL, authFetch } from './SocialScope';
+import { safetyPlanSections } from './safetyPlanSections';
+
+
 
 const RISK_COLORS = {
   LOW: { bg: 'bg-green-100', text: 'text-green-800', border: 'border-green-400', badge: 'bg-green-600' },
@@ -383,42 +386,18 @@ const RiskAssessmentPanel = ({ participantId }) => {
         badge={assessment.safetyPlan ? 'Loaded' : 'Not synced'}>
         {assessment.safetyPlan ? (
           <div className="space-y-3 text-sm p-2">
-            {assessment.safetyPlan.warningSigns?.length > 0 && (
-              <div>
-                <h4 className="font-semibold text-gray-700">Warning Signs</h4>
+            {/* Same seven steps, order and titles as the participant's app
+                (safety_plan_screen.dart) and the HTML/PDF summaries
+                (risk_assessment.safety_plan_sections). Step 3 was missing here
+                until 2026-12-07. */}
+            {safetyPlanSections(assessment.safetyPlan).map(({ title, lines }) => (
+              <div key={title}>
+                <h4 className="font-semibold text-gray-700">{title}</h4>
                 <ul className="list-disc list-inside text-gray-600">
-                  {assessment.safetyPlan.warningSigns.map((w, i) => <li key={i}>{w}</li>)}
+                  {lines.map((line, i) => <li key={i}>{line}</li>)}
                 </ul>
               </div>
-            )}
-            {assessment.safetyPlan.copingStrategies?.length > 0 && (
-              <div>
-                <h4 className="font-semibold text-gray-700">Coping Strategies</h4>
-                <ul className="list-disc list-inside text-gray-600">
-                  {assessment.safetyPlan.copingStrategies.map((c, i) => <li key={i}>{c}</li>)}
-                </ul>
-              </div>
-            )}
-            {assessment.safetyPlan.supportContacts?.length > 0 && (
-              <div>
-                <h4 className="font-semibold text-gray-700">Support Network</h4>
-                <ul className="list-disc list-inside text-gray-600">
-                  {assessment.safetyPlan.supportContacts.map((c, i) => <li key={i}>{c.name} — {c.phone}</li>)}
-                </ul>
-              </div>
-            )}
-            {assessment.safetyPlan.clinicianName && (
-              <div>
-                <h4 className="font-semibold text-gray-700">Clinician</h4>
-                <p className="text-gray-600">{assessment.safetyPlan.clinicianName} — {assessment.safetyPlan.clinicianPhone}</p>
-              </div>
-            )}
-            {assessment.safetyPlan.localErName && (
-              <div>
-                <h4 className="font-semibold text-gray-700">Local ER</h4>
-                <p className="text-gray-600">{assessment.safetyPlan.localErName} — {assessment.safetyPlan.localErPhone} — {assessment.safetyPlan.localErAddress}</p>
-              </div>
-            )}
+            ))}
           </div>
         ) : <p className="text-gray-500 text-sm p-2">Safety plan not yet synced from REDCap.</p>}
       </CollapsibleSection>

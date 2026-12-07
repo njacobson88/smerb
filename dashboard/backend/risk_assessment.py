@@ -2,6 +2,7 @@
 # Compiles EMA + C-SSRS + Safety Plan data into a live risk assessment,
 # generates PDF, and emails to Slack.
 
+import html
 import os
 import json
 import base64
@@ -232,6 +233,76 @@ def _fetch_alert_history(p_ref, limit=20):
 # PDF generation
 # ---------------------------------------------------------------------------
 
+# One ordered description of the safety plan, shared by every rendering (HTML
+# summary, PDF, and the dashboard panel mirrors it). Titles and numbering match
+# lib/features/safety/screens/safety_plan_screen.dart, which is what the
+# participant sees, so staff and participant look at the same plan. Each entry
+# is (title, lines); sections with no content are omitted. Added 2026-12-07
+# after staff noticed Step 3 (and Steps 6 and 7) were missing from the dashboard.
+SAFETY_PLAN_STEP_TITLES = [
+    "Step 1: My Warning Signs",
+    "Step 2: My Coping Strategies",
+    "Step 3: People & Places for Distraction",
+    "Step 4: People I Can Ask for Help",
+    "Step 5: Professionals & Crisis Resources",
+    "Step 6: Making My Environment Safe",
+    "Step 7: My Reasons for Living",
+]
+
+
+def _contact_line(c):
+    """'Name — phone' or just 'Name' (Step 3 people are usually entered without a phone)."""
+    if not isinstance(c, dict):
+        return str(c)
+    name = (c.get("name") or "").strip()
+    phone = (c.get("phone") or "").strip()
+    return f"{name} — {phone}" if phone else name
+
+
+def safety_plan_sections(sp):
+    """Return [(title, [line, ...]), ...] for every populated step of a safety plan doc."""
+    if not sp:
+        return []
+    out = []
+    t = SAFETY_PLAN_STEP_TITLES
+
+    def _strings(key):
+        v = sp.get(key)
+        if isinstance(v, str):
+            v = [v]
+        return [str(x).strip() for x in (v or []) if str(x).strip()]
+
+    if _strings("warningSigns"):
+        out.append((t[0], _strings("warningSigns")))
+    if _strings("copingStrategies"):
+        out.append((t[1], _strings("copingStrategies")))
+    step3 = [_contact_line(c) for c in (sp.get("distractionContacts") or []) if _contact_line(c)]
+    step3 += [f"Place: {_contact_line(p)}" for p in (sp.get("distractionPlaces") or []) if _contact_line(p)]
+    if step3:
+        out.append((t[2], step3))
+    step4 = [_contact_line(c) for c in (sp.get("supportContacts") or []) if _contact_line(c)]
+    if step4:
+        out.append((t[3], step4))
+    step5 = []
+    if sp.get("clinicianName"):
+        line = f"Clinician: {_contact_line({'name': sp['clinicianName'], 'phone': sp.get('clinicianPhone')})}"
+        if sp.get("clinicianErContact") and sp["clinicianErContact"] != "N/a":
+            line += f" (after-hours: {sp['clinicianErContact']})"
+        step5.append(line)
+    if sp.get("localErName"):
+        parts = [sp["localErName"], sp.get("localErPhone"), sp.get("localErAddress")]
+        step5.append("Local ER: " + " — ".join(x for x in parts if x))
+    if sp.get("erServiceNumber"):
+        step5.append(f"Emergency services: {sp['erServiceNumber']}")
+    if step5:
+        out.append((t[4], step5))
+    if _strings("environmentSafety"):
+        out.append((t[5], _strings("environmentSafety")))
+    if _strings("reasonsToLive"):
+        out.append((t[6], _strings("reasonsToLive")))
+    return out
+
+
 def build_risk_assessment_html(assessment, generated_by="system"):
     """Build HTML for the Risk Assessment Summary PDF."""
     risk_colors = {
@@ -327,39 +398,15 @@ def build_risk_assessment_html(assessment, generated_by="system"):
             parts.append(f'<tr{cls}><td>{label}</td><td>{vs}</td></tr>')
         parts.append("</table>")
 
-    # Safety Plan
+    # Safety Plan — same steps, same order and titles as the participant's app.
     sp = assessment.get("safetyPlan")
     if sp:
         parts.append("<h2>Safety Plan</h2>")
-        for title, key in [
-            ("Step 1: Warning Signs", "warningSigns"),
-            ("Step 2: Coping Strategies", "copingStrategies"),
-            ("Step 6: Environment Safety", "environmentSafety"),
-        ]:
-            items = sp.get(key, [])
-            if items:
-                parts.append(f"<h3>{title}</h3><ul>")
-                for item in items:
-                    parts.append(f"<li>{item}</li>")
-                parts.append("</ul>")
-
-        for contacts_key, title in [
-            ("supportContacts", "Step 4: Support Network"),
-            ("distractionContacts", "Step 3: Distraction Contacts"),
-        ]:
-            contacts = sp.get(contacts_key, [])
-            if contacts:
-                parts.append(f"<h3>{title}</h3><ul>")
-                for c in contacts:
-                    parts.append(f"<li>{c.get('name', '')} — {c.get('phone', '')}</li>")
-                parts.append("</ul>")
-
-        if sp.get("clinicianName"):
-            parts.append(f"<h3>Clinician</h3><p>{sp['clinicianName']} — {sp.get('clinicianPhone', '')}</p>")
-        if sp.get("localErName"):
-            parts.append(f"<p>Local ER: {sp['localErName']} — {sp.get('localErPhone', '')} — {sp.get('localErAddress', '')}</p>")
-        if sp.get("reasonsToLive"):
-            parts.append(f"<h3>Step 7: Reasons for Living</h3><p>{sp['reasonsToLive']}</p>")
+        for title, lines in safety_plan_sections(sp):
+            parts.append(f"<h3>{html.escape(title)}</h3><ul>")
+            for line in lines:
+                parts.append(f"<li>{html.escape(line)}</li>")
+            parts.append("</ul>")
 
     # Alert History
     alerts = assessment.get("alertHistory", [])
@@ -524,25 +571,17 @@ def build_risk_assessment_pdf(assessment, pdf_path, generated_by="system"):
             pdf.table_row(label, vs, highlight=(v is True))
         pdf.ln(2)
 
-    # Safety Plan Summary
+    # Safety Plan — every populated step, matching the app and the HTML summary.
     sp = assessment.get("safetyPlan")
     if sp:
         pdf.section_title("Safety Plan")
-        pdf.set_font("Helvetica", "", 8)
-        for title, key in [("Warning Signs", "warningSigns"), ("Coping Strategies", "copingStrategies"), ("Environment Safety", "environmentSafety")]:
-            items = sp.get(key, [])
-            if items:
-                pdf.set_font("Helvetica", "B", 8)
-                pdf.cell(0, 5, title, new_x="LMARGIN", new_y="NEXT")
-                pdf.set_font("Helvetica", "", 8)
-                for item in items:
-                    pdf.cell(5, 4, "", new_x="RIGHT")
-                    pdf.cell(0, 4, _safe(f"- {item}"), new_x="LMARGIN", new_y="NEXT")
-        if sp.get("reasonsToLive"):
+        for title, lines in safety_plan_sections(sp):
             pdf.set_font("Helvetica", "B", 8)
-            pdf.cell(0, 5, "Reasons for Living", new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(0, 5, _safe(title), new_x="LMARGIN", new_y="NEXT")
             pdf.set_font("Helvetica", "", 8)
-            pdf.multi_cell(0, 4, _safe(sp["reasonsToLive"]))
+            for line in lines:
+                pdf.cell(5, 4, "", new_x="RIGHT")
+                pdf.multi_cell(0, 4, _safe(f"- {line}"), new_x="LMARGIN", new_y="NEXT")
         pdf.ln(2)
 
     # Alert History
