@@ -19,6 +19,9 @@ screener time and turns them into REVIEW flags, never into an exclusion:
     ip_non_us          consent-time IP geolocates outside the US
     ip_proxy           consent-time IP is a VPN / proxy / Tor / hosting address
     dup_other_name     a prior record shares a phone or email under a DIFFERENT name
+    email_disposable   e-mail domain is on the disposable-email-domains block list
+                       (data/disposable_email_blocklist.conf, CC0; 0 hits on the
+                       1,034 historical screener e-mails checked 2026-12-09)
 
   soft flags (two or more together put the record on hold; one alone is only
   shown in the review report)
@@ -28,6 +31,9 @@ screener time and turns them into REVIEW flags, never into an exclusion:
     burst              3+ other screeners started within 10 minutes of this one
     dup_same_name      a prior NAMED record shares phone/email under the same
                        name (a resubmission; usually benign, worth a look)
+    email_relay        e-mail is an alias/forwarding relay (Firefox Relay, Apple
+                       Hide My Email, DuckDuckGo, SimpleLogin, addy.io): a real
+                       inbox behind it, but no stable identity
 
   recorded but not scored
     fr_dup_records also lists prior records that never reached the consent
@@ -110,8 +116,19 @@ TRIGGER_INSTRUMENTS = ("email_text_optin",)   # last screener form with contact 
 
 # Score weights. Hard = 2, soft = 1, hold at >= 2: one hard flag or two soft
 # flags holds; one soft flag is report-only.
-HARD_FLAGS = {"phone_voip": 2, "phone_non_us": 2, "ip_non_us": 2, "ip_proxy": 2, "dup_other_name": 2}
-SOFT_FLAGS = {"name_pattern": 1, "phone_mismatch": 1, "phone_invalid": 1, "burst": 1, "dup_same_name": 1}
+HARD_FLAGS = {"phone_voip": 2, "phone_non_us": 2, "ip_non_us": 2, "ip_proxy": 2, "dup_other_name": 2,
+              "email_disposable": 2}
+SOFT_FLAGS = {"name_pattern": 1, "phone_mismatch": 1, "phone_invalid": 1, "burst": 1, "dup_same_name": 1,
+              "email_relay": 1}
+
+# Alias/forwarding relays. Not disposable (mail reaches a real inbox) and used
+# by privacy-minded real people, so soft. Encrypted mailbox providers such as
+# Proton or Tuta are ordinary providers and are NOT listed here.
+RELAY_DOMAINS = frozenset({"privaterelay.appleid.com", "mozmail.com", "duck.com", "simplelogin.co",
+                           "simplelogin.com", "simplelogin.fr", "aleeas.com", "anonaddy.me", "anonaddy.com",
+                           "addy.io", "passmail.net", "passmail.com", "passinbox.com", "passfwd.com",
+                           "icloud.com.relay", "relay.firefox.com"})
+_DISPOSABLE_CACHE: dict = {}
 HOLD_THRESHOLD = 2
 
 # US territories share the +1 plan; a PR/VI/GU number is a US resident's number.
@@ -195,6 +212,42 @@ def canonical_email(raw) -> str:
         local = local.replace(".", "")
         dom = "gmail.com"
     return f"{local}@{dom}" if local else ""
+
+
+def email_domain(raw) -> str:
+    e = (raw or "").strip().lower()
+    return e.rsplit("@", 1)[1] if "@" in e else ""
+
+
+def load_disposable_domains(path: Optional[str] = None) -> frozenset:
+    """Block list from disposable-email-domains (one domain per line, '#'
+    comments). Cached per path. Missing file -> empty set (flag never fires)."""
+    path = path or os.getenv("APPLICANT_REVIEW_DISPOSABLE_FILE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data", "disposable_email_blocklist.conf")
+    if path not in _DISPOSABLE_CACHE:
+        doms = set()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    d = line.strip().lower()
+                    if d and not d.startswith("#"):
+                        doms.add(d)
+        except OSError:
+            logger.warning(f"[ApplicantReview] disposable-domain list not found at {path}")
+        _DISPOSABLE_CACHE[path] = frozenset(doms)
+    return _DISPOSABLE_CACHE[path]
+
+
+def disposable_domain_match(domain: str, block: Iterable[str]) -> Optional[str]:
+    """The listed domain that covers `domain` (exact or a parent domain, since
+    throwaway services hand out sub-domains), else None."""
+    block = block if isinstance(block, (set, frozenset)) else set(block)
+    parts = (domain or "").lower().split(".")
+    for i in range(max(len(parts) - 1, 0)):
+        cand = ".".join(parts[i:])
+        if cand in block:
+            return cand
+    return None
 
 
 def email_digit_count(raw) -> int:
@@ -453,6 +506,7 @@ def evaluate_record(record: dict, roster: Iterable[dict], *, first_names: Iterab
                     phone_lookup: Optional[Callable[[str], dict]] = None,
                     ip_lookup: Optional[Callable[[str], dict]] = None,
                     ip_secret: Optional[str] = None,
+                    disposable_domains: Optional[Iterable[str]] = None,
                     now: Optional[datetime] = None) -> ReviewResult:
     """Pure-ish: all I/O comes through the injected lookups. `roster` is every
     other screener record (thin dicts with ROSTER_FIELDS + verification_timestamp)."""
@@ -542,6 +596,16 @@ def evaluate_record(record: dict, roster: Iterable[dict], *, first_names: Iterab
     fields[F_NAME_PATTERN] = "1" if reason else "0"
     if reason:
         flags["name_pattern"] = reason
+
+    # --- e-mail domain ------------------------------------------------------
+    dom = email_domain(record.get("subj_email"))
+    if dom:
+        block = disposable_domains if disposable_domains is not None else load_disposable_domains()
+        hit = disposable_domain_match(dom, block)
+        if hit:
+            flags["email_disposable"] = f"email_disposable: e-mail domain {dom} is a disposable/temporary mail service ({hit})"
+        elif disposable_domain_match(dom, RELAY_DOMAINS):
+            flags["email_relay"] = f"email_relay: e-mail domain {dom} is an alias/forwarding relay"
 
     # --- burst --------------------------------------------------------------
     n = burst_size(record, roster)

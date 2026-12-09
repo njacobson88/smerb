@@ -120,11 +120,13 @@ Integration steps, in order (each is a separate reviewed change):
 | `ip_non_us` | hard | consent IP outside the US |
 | `ip_proxy` | hard | consent IP is VPN / proxy / Tor / hosting |
 | `dup_other_name` | hard | a prior record shares the OTP phone, contact phone or canonical e-mail under a different name |
+| `email_disposable` | hard | e-mail domain (or a parent domain) is on the disposable-email-domains block list bundled at `dashboard/backend/data/` (CC0, 10,829 domains, snapshot 2026-12-09) |
 | `name_pattern` | soft | every surname token is a common given name and not in the exempt list (Morgan, James, Taylor, …), or the surname repeats the first name |
 | `phone_mismatch` | soft | OTP phone ≠ contact phone |
 | `phone_invalid` | soft | libphonenumber cannot validate the number (typo or fake) |
 | `burst` | soft | 3+ other screeners started within 10 minutes |
 | `dup_same_name` | soft | a prior **named** record is the same person (resubmission) |
+| `email_relay` | soft | alias/forwarding relay domain (Firefox Relay, Apple Hide My Email, DuckDuckGo, SimpleLogin, addy.io); Proton/Tuta are ordinary providers and not flagged |
 | (none) | listed only | a prior record with the same phone that never reached the consent page is written to `fr_dup_records` but not scored |
 
 Dropped after replay on 2,006 records: e-mail digit count (28% of all
@@ -141,6 +143,10 @@ have needed the IP or phone lookups. Roster-wide the offline rules would have
 held about 1% of applicants (8 different-name phone/e-mail matches, 4 Canadian
 numbers, a handful of two-soft-flag combinations) and none of the 40 enrolled
 participants; `name_pattern` fired on 32 applicants and 0 enrolled.
+Historical disposable-domain check (2026-12-09): 0 of 1,034 screener e-mails
+matched the block list; the 75 distinct domains were gmail, yahoo, icloud,
+outlook, hotmail, aol, 40 .edu domains, a few Proton addresses and one Firefox
+Relay address.
 
 ## 6. IRB / privacy notes
 

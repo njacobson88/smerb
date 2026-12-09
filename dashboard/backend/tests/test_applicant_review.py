@@ -79,6 +79,27 @@ class NamePattern(unittest.TestCase):
         self.assertIn("jacob", names)
 
 
+class DisposableEmail(unittest.TestCase):
+    BLOCK = frozenset({"mailinator.com", "tempmail.dev", "sharklasers.com"})
+
+    def test_exact_and_subdomain_match(self):
+        self.assertEqual(ar.disposable_domain_match("mailinator.com", self.BLOCK), "mailinator.com")
+        self.assertEqual(ar.disposable_domain_match("abc.tempmail.dev", self.BLOCK), "tempmail.dev")
+        self.assertIsNone(ar.disposable_domain_match("gmail.com", self.BLOCK))
+        self.assertIsNone(ar.disposable_domain_match("", self.BLOCK))
+
+    def test_bundled_list_loads(self):
+        doms = ar.load_disposable_domains()
+        self.assertGreater(len(doms), 5000)
+        self.assertIn("mailinator.com", doms)
+        self.assertNotIn("gmail.com", doms)
+        self.assertNotIn("icloud.com", doms)
+        self.assertNotIn("dartmouth.edu", doms)
+
+    def test_missing_file_is_empty(self):
+        self.assertEqual(ar.load_disposable_domains("/nonexistent/list.conf"), frozenset())
+
+
 class Duplicates(unittest.TestCase):
     def test_same_phone_different_name_is_hard_flag(self):
         # 1048 / 1049 shape: one OTP phone, two names, 9 minutes apart.
@@ -141,6 +162,7 @@ class Evaluate(unittest.TestCase):
         kw.setdefault("first_names", NAMES)
         kw.setdefault("ip_secret", SECRET)
         kw.setdefault("now", self.NOW)
+        kw.setdefault("disposable_domains", set())
         return ar.evaluate_record(record, list(roster) + [record], **kw)
 
     def test_clean_record_scores_zero(self):
@@ -164,6 +186,20 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(r.fields[ar.F_DUP_RECORDS], "1048")
         self.assertEqual(r.fields[ar.F_DUP_OTHER_NAME], "1")
         self.assertIn("1048", r.fields[ar.F_REASONS])
+
+    def test_disposable_email_holds(self):
+        r = self.ev(rec("40", email="x@mailinator.com"), disposable_domains={"mailinator.com"})
+        self.assertEqual(set(r.flags), {"email_disposable"})
+        self.assertTrue(r.hold)
+
+    def test_relay_email_is_soft(self):
+        r = self.ev(rec("41", email="x@mozmail.com"), disposable_domains=set())
+        self.assertEqual(set(r.flags), {"email_relay"})
+        self.assertFalse(r.hold)
+
+    def test_proton_is_not_flagged(self):
+        r = self.ev(rec("42", email="x@proton.me"), disposable_domains=set())
+        self.assertEqual(r.score, 0)
 
     def test_email_digits_not_scored(self):
         r = self.ev(rec("6", email="jj12345@gmail.com"))
