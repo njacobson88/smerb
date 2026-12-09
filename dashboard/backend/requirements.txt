@@ -13,3 +13,4 @@ google-cloud-secret-manager>=2.18.0
 google-auth>=2.27.0
 twilio>=9.0.0
 fpdf2>=2.7.0
+phonenumbers>=8.13.0
