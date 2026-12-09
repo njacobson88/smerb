@@ -100,6 +100,52 @@ class DisposableEmail(unittest.TestCase):
         self.assertEqual(ar.load_disposable_domains("/nonexistent/list.conf"), frozenset())
 
 
+class BrowserSignals(unittest.TestCase):
+    def test_tz_classification(self):
+        self.assertTrue(ar.tz_is_us("America/New_York 300"))
+        self.assertTrue(ar.tz_is_us("Pacific/Honolulu 600"))
+        self.assertTrue(ar.tz_is_us("America/Puerto_Rico 240"))
+        self.assertFalse(ar.tz_is_us("Africa/Lagos -60"))
+        self.assertFalse(ar.tz_is_us("America/Toronto 300"))
+        self.assertFalse(ar.tz_is_us("America/Sao_Paulo -180"))
+        self.assertFalse(ar.tz_is_us("Europe/London 0"))
+        self.assertTrue(ar.tz_is_us("America/Indiana/Indianapolis 300"))
+        self.assertTrue(ar.tz_is_us("US/Eastern 300"))
+        self.assertIsNone(ar.tz_is_us(""))
+        self.assertIsNone(ar.tz_is_us("UTC 0"))
+        self.assertIsNone(ar.tz_is_us("Etc/GMT+5 300"))
+
+    def test_lang(self):
+        self.assertTrue(ar.lang_is_english("en-US"))
+        self.assertTrue(ar.lang_is_english("en"))
+        self.assertFalse(ar.lang_is_english("fr-FR"))
+        self.assertIsNone(ar.lang_is_english(""))
+
+    def test_ua_platform_and_mismatch(self):
+        ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
+        android = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+        win = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+        self.assertEqual(ar.ua_platform(ios), "ios")
+        self.assertEqual(ar.ua_platform(android), "android")
+        self.assertEqual(ar.ua_platform(win), "desktop")
+        self.assertIsNone(ar.device_mismatch(ios, "0"))
+        self.assertIsNotNone(ar.device_mismatch(android, "0"))
+        self.assertIsNotNone(ar.device_mismatch(win, "1"))
+        self.assertIsNone(ar.device_mismatch(win, ""))
+        self.assertIsNone(ar.device_mismatch("", "0"))
+
+    def test_fingerprint_matches(self):
+        fp = "a" * 64
+        prior = rec("1", first="Alpha", last="One", fr_fingerprint=fp)
+        unnamed = rec("2", first="", last="", email="", fr_fingerprint=fp)
+        me = rec("3", first="Beta", last="Two", fr_fingerprint=fp)
+        m = ar.find_fingerprint_matches(me, [prior, unnamed, me])
+        self.assertEqual([x["record_id"] for x in m], ["1", "2"])
+        self.assertFalse(m[0]["same_name"])
+        self.assertTrue(m[1]["same_name"] and m[1]["unnamed"])
+        self.assertEqual(ar.find_fingerprint_matches(rec("4", fr_fingerprint="short"), [prior]), [])
+
+
 class Duplicates(unittest.TestCase):
     def test_same_phone_different_name_is_hard_flag(self):
         # 1048 / 1049 shape: one OTP phone, two names, 9 minutes apart.
@@ -186,6 +232,50 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(r.fields[ar.F_DUP_RECORDS], "1048")
         self.assertEqual(r.fields[ar.F_DUP_OTHER_NAME], "1")
         self.assertIn("1048", r.fields[ar.F_REASONS])
+
+    def test_foreign_timezone_holds(self):
+        r = self.ev(rec("50", fr_tz="Africa/Lagos -60"))
+        self.assertEqual(set(r.flags), {"tz_non_us"})
+        self.assertTrue(r.hold)
+        self.assertEqual(r.fields[ar.F_TZ_NON_US], "1")
+
+    def test_us_timezone_clean(self):
+        r = self.ev(rec("51", fr_tz="America/Chicago 360", fr_lang="en-US"))
+        self.assertEqual(r.score, 0)
+        self.assertEqual(r.fields[ar.F_TZ_NON_US], "0")
+
+    def test_tz_ip_mismatch_is_the_vpn_tell(self):
+        p = ar.sign_ip_payload({"ip": "96.63.217.74", "t": 1, "country": "US", "proxy": False, "type": "Residential"}, SECRET)
+        r = self.ev(rec("52", fr_ip_payload=p, fr_tz="Asia/Karachi -300"))
+        self.assertIn("tz_ip_mismatch", r.flags)
+        self.assertIn("tz_non_us", r.flags)
+
+    def test_language_and_device_are_soft(self):
+        win = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120"
+        r = self.ev(rec("53", fr_lang="fr-FR", fr_ua=win, subj_device_type="0"))
+        self.assertEqual(set(r.flags), {"lang_non_en", "device_mismatch"})
+        self.assertTrue(r.hold)  # two soft flags
+        r2 = self.ev(rec("54", fr_lang="es-US"))
+        self.assertFalse(r2.hold)
+
+    def test_fingerprint_other_name_holds(self):
+        fp = "b" * 64
+        prior = rec("60", otp="9995550100", email="p@gmail.com", first="Alpha", last="One", fr_fingerprint=fp)
+        r = self.ev(rec("61", first="Beta", last="Two", fr_fingerprint=fp), [prior])
+        self.assertIn("fingerprint_other_name", r.flags)
+        self.assertTrue(r.hold)
+        self.assertEqual(r.fields[ar.F_FP_RECORDS], "60")
+
+    def test_fingerprint_same_name_soft_and_unnamed_unscored(self):
+        fp = "c" * 64
+        prior = rec("62", otp="9995550100", email="q@gmail.com", first="Ana", last="Rivera", fr_fingerprint=fp)
+        r = self.ev(rec("63", first="Ana", last="Rivera", fr_fingerprint=fp), [prior])
+        self.assertEqual(set(r.flags), {"fingerprint_same_name"})
+        self.assertFalse(r.hold)
+        unnamed = rec("64", otp="9995550100", email="", first="", last="", fr_fingerprint=fp)
+        r2 = self.ev(rec("65", fr_fingerprint=fp), [unnamed])
+        self.assertEqual(r2.score, 0)
+        self.assertEqual(r2.fields[ar.F_FP_RECORDS], "64")
 
     def test_disposable_email_holds(self):
         r = self.ev(rec("40", email="x@mailinator.com"), disposable_domains={"mailinator.com"})

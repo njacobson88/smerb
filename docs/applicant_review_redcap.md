@@ -35,6 +35,13 @@ survey and tagged `@HIDDEN-SURVEY`.
 | `fr_review_score` | text (integer) | hard flag = 2, soft flag = 1 |
 | `fr_hold` | yesno | **1 = do not invite until a coordinator clears it** |
 | `fr_checked_at` | text (datetime Y-M-D H:M:S) | |
+| `fr_tz` | text | `@HIDDEN-SURVEY`. Browser IANA zone + UTC offset, written by the script in 3b |
+| `fr_lang` | text | `@HIDDEN-SURVEY`. Browser language |
+| `fr_ua` | text | `@HIDDEN-SURVEY`. User agent, truncated to 250 chars |
+| `fr_screen` | text | `@HIDDEN-SURVEY`. width x height x pixel ratio |
+| `fr_fingerprint` | text | `@HIDDEN-SURVEY`. SHA-256 of the browser values, computed in the browser |
+| `fr_tz_non_us` | yesno | 1 = browser clock outside the US. Backend writes it; REDCap can also derive it with `@CALCTEXT` if wanted in alerts before integration |
+| `fr_fp_records` | text | prior record ids with the same browser fingerprint |
 | `fr_cleared_by` | text | staff-only, typed by the coordinator when clearing a hold |
 | `fr_cleared_note` | notes | why the hold was cleared or confirmed |
 
@@ -84,6 +91,34 @@ unreachable.
 `BACKEND_HOST` = the Cloud Run host in `CLAUDE.md`. The response is a signed
 string; the browser never sees a verdict, so the page tells a scammer nothing.
 
+### 3b. Browser-signal snippet (needs no backend)
+
+Second descriptive field on the same page, after the five hidden `fr_tz` …
+`fr_fingerprint` fields. Everything it records is already exposed to any web
+page; it only files it with the record.
+
+```html
+<script>
+(function () {
+  function set(n, v) { var f = document.querySelector('input[name="' + n + '"]'); if (f && !f.value) f.value = v; }
+  var tz = ((Intl.DateTimeFormat().resolvedOptions().timeZone) || '') + ' ' + new Date().getTimezoneOffset();
+  var lang = navigator.language || '';
+  var ua = navigator.userAgent || '';
+  var scr = screen.width + 'x' + screen.height + 'x' + (window.devicePixelRatio || 1);
+  set('fr_tz', tz); set('fr_lang', lang); set('fr_ua', ua.slice(0, 250)); set('fr_screen', scr);
+  var raw = [tz, lang, ua, scr, navigator.hardwareConcurrency || '', navigator.maxTouchPoints || ''].join('|');
+  if (window.crypto && crypto.subtle) {
+    crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw)).then(function (h) {
+      set('fr_fingerprint', Array.from(new Uint8Array(h)).map(function (b) { return b.toString(16).padStart(2, '0'); }).join(''));
+    });
+  }
+})();
+</script>
+```
+
+Use `@HIDDEN-SURVEY`, not `@HIDDEN`: the former hides the row but keeps the
+input in the form, which the script needs.
+
 ## 4. Backend configuration (when integrating)
 
 | env / secret | purpose |
@@ -120,12 +155,18 @@ Integration steps, in order (each is a separate reviewed change):
 | `ip_non_us` | hard | consent IP outside the US |
 | `ip_proxy` | hard | consent IP is VPN / proxy / Tor / hosting |
 | `dup_other_name` | hard | a prior record shares the OTP phone, contact phone or canonical e-mail under a different name |
+| `tz_non_us` | hard | browser clock set to a zone outside the US and its territories (explicit tzdata allow-list; UTC/Etc = unknown, not flagged) |
+| `tz_ip_mismatch` | hard | US IP but non-US browser clock: the VPN tell |
+| `fingerprint_other_name` | hard | a prior record was filled from the same browser under a different name |
 | `email_disposable` | hard | e-mail domain (or a parent domain) is on the disposable-email-domains block list bundled at `dashboard/backend/data/` (CC0, 10,829 domains, snapshot 2026-12-09) |
 | `name_pattern` | soft | every surname token is a common given name and not in the exempt list (Morgan, James, Taylor, …), or the surname repeats the first name |
 | `phone_mismatch` | soft | OTP phone ≠ contact phone |
 | `phone_invalid` | soft | libphonenumber cannot validate the number (typo or fake) |
 | `burst` | soft | 3+ other screeners started within 10 minutes |
 | `dup_same_name` | soft | a prior **named** record is the same person (resubmission) |
+| `lang_non_en` | soft | browser language is not English |
+| `device_mismatch` | soft | user agent is a desktop browser, or contradicts the declared iPhone/Android |
+| `fingerprint_same_name` | soft | same browser and same name on a prior record (resubmission) |
 | `email_relay` | soft | alias/forwarding relay domain (Firefox Relay, Apple Hide My Email, DuckDuckGo, SimpleLogin, addy.io); Proton/Tuta are ordinary providers and not flagged |
 | (none) | listed only | a prior record with the same phone that never reached the consent page is written to `fr_dup_records` but not scored |
 

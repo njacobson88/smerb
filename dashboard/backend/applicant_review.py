@@ -22,6 +22,10 @@ screener time and turns them into REVIEW flags, never into an exclusion:
     email_disposable   e-mail domain is on the disposable-email-domains block list
                        (data/disposable_email_blocklist.conf, CC0; 0 hits on the
                        1,034 historical screener e-mails checked 2026-12-09)
+    tz_non_us          browser time zone (hidden field fr_tz) is outside the US
+    tz_ip_mismatch     US IP but a non-US browser clock: the classic VPN tell
+    fingerprint_other_name  a prior record was filled from the same browser
+                       (fr_fingerprint) under a DIFFERENT name
 
   soft flags (two or more together put the record on hold; one alone is only
   shown in the review report)
@@ -34,6 +38,15 @@ screener time and turns them into REVIEW flags, never into an exclusion:
     email_relay        e-mail is an alias/forwarding relay (Firefox Relay, Apple
                        Hide My Email, DuckDuckGo, SimpleLogin, addy.io): a real
                        inbox behind it, but no stable identity
+    lang_non_en        browser language is not English
+    device_mismatch    user agent (fr_ua) contradicts the declared device: desktop
+                       browser, or Android UA with "iPhone" declared / vice versa
+    fingerprint_same_name   same browser, same name on a prior record (resubmission)
+
+The browser values (fr_tz, fr_lang, fr_ua, fr_screen, fr_fingerprint) are
+written by a script in a descriptive field on the verification survey, see
+docs/applicant_review_redcap.md section 3b. They are self-reported by the
+browser: good against the careless majority, not proof.
 
   recorded but not scored
     fr_dup_records also lists prior records that never reached the consent
@@ -110,6 +123,13 @@ F_REASONS = "fr_review_reasons"         # human-readable, one per line
 F_SCORE = "fr_review_score"
 F_HOLD = "fr_hold"                      # 1 = do not invite until cleared
 F_CHECKED_AT = "fr_checked_at"
+F_TZ = "fr_tz"                          # hidden; browser IANA zone + UTC offset minutes
+F_LANG = "fr_lang"                      # hidden; navigator.language
+F_UA = "fr_ua"                          # hidden; user agent (truncated)
+F_SCREEN = "fr_screen"                  # hidden; WxHxDPR
+F_FINGERPRINT = "fr_fingerprint"        # hidden; sha256 of the above + hw hints
+F_TZ_NON_US = "fr_tz_non_us"            # 1/0, written by the backend (REDCap @CALCTEXT can also do it)
+F_FP_RECORDS = "fr_fp_records"          # prior record ids with the same fingerprint
 
 SCREENER_EVENT = "consent__screener_arm_1"
 TRIGGER_INSTRUMENTS = ("email_text_optin",)   # last screener form with contact info
@@ -117,9 +137,27 @@ TRIGGER_INSTRUMENTS = ("email_text_optin",)   # last screener form with contact 
 # Score weights. Hard = 2, soft = 1, hold at >= 2: one hard flag or two soft
 # flags holds; one soft flag is report-only.
 HARD_FLAGS = {"phone_voip": 2, "phone_non_us": 2, "ip_non_us": 2, "ip_proxy": 2, "dup_other_name": 2,
-              "email_disposable": 2}
+              "email_disposable": 2, "tz_non_us": 2, "tz_ip_mismatch": 2, "fingerprint_other_name": 2}
 SOFT_FLAGS = {"name_pattern": 1, "phone_mismatch": 1, "phone_invalid": 1, "burst": 1, "dup_same_name": 1,
-              "email_relay": 1}
+              "email_relay": 1, "lang_non_en": 1, "device_mismatch": 1, "fingerprint_same_name": 1}
+
+# IANA zones used in the US and its territories (exhaustive per tzdata). An
+# explicit allow-list: an unknown "America/..." zone is Canada, Mexico or South
+# America and counts as non-US.
+US_ZONES = frozenset({
+    "America/New_York", "America/Detroit", "America/Kentucky/Louisville", "America/Kentucky/Monticello",
+    "America/Indiana/Indianapolis", "America/Indiana/Vincennes", "America/Indiana/Winamac", "America/Indiana/Marengo",
+    "America/Indiana/Petersburg", "America/Indiana/Vevay", "America/Indiana/Tell_City", "America/Indiana/Knox",
+    "America/Indianapolis", "America/Fort_Wayne", "America/Louisville", "America/Chicago", "America/Menominee",
+    "America/North_Dakota/Center", "America/North_Dakota/New_Salem", "America/North_Dakota/Beulah", "America/Denver",
+    "America/Boise", "America/Phoenix", "America/Shiprock", "America/Los_Angeles", "America/Anchorage", "America/Juneau",
+    "America/Sitka", "America/Metlakatla", "America/Yakutat", "America/Nome", "America/Adak", "America/Atka",
+    "America/Puerto_Rico", "America/St_Thomas", "America/Virgin", "Pacific/Honolulu", "Pacific/Johnston",
+    "Pacific/Guam", "Pacific/Saipan", "Pacific/Pago_Pago", "Pacific/Samoa", "Pacific/Midway", "Pacific/Wake",
+    "US/Eastern", "US/Central", "US/Mountain", "US/Pacific", "US/Alaska", "US/Hawaii", "US/Arizona", "US/Aleutian",
+    "US/East-Indiana", "US/Indiana-Starke", "US/Michigan", "US/Samoa", "Navajo",
+    "EST", "EST5EDT", "CST6CDT", "MST", "MST7MDT", "PST8PDT", "HST",
+})
 
 # Alias/forwarding relays. Not disposable (mail reaches a real inbox) and used
 # by privacy-minded real people, so soft. Encrypted mailbox providers such as
@@ -146,10 +184,14 @@ RECORD_FIELDS = (
     "record_id", "otp_phone", "subj_phone", "subj_email",
     "subj_first_name", "subj_last_name", "subj_name_first_last",
     "subj_pref_communication", "source_id", "subj_qualified", "ne_reason",
-    F_IP_PAYLOAD,
+    "subj_device_type", "device_type",
+    F_IP_PAYLOAD, F_TZ, F_LANG, F_UA, F_SCREEN, F_FINGERPRINT,
 )
 ROSTER_FIELDS = ("record_id", "otp_phone", "subj_phone", "subj_email",
-                 "subj_first_name", "subj_last_name", "subj_name_first_last")
+                 "subj_first_name", "subj_last_name", "subj_name_first_last", F_FINGERPRINT)
+
+# REDCap codes on subj_device_type / device_type: 0 = iOS, 1 = Android.
+DEVICE_CODES = {"0": "ios", "1": "android"}
 
 # Common US given names used as the fallback first-name list for the
 # name-pattern flag. The production list should be the SSA national names file
@@ -248,6 +290,73 @@ def disposable_domain_match(domain: str, block: Iterable[str]) -> Optional[str]:
         if cand in block:
             return cand
     return None
+
+
+def tz_is_us(tz_value) -> Optional[bool]:
+    """fr_tz holds 'Area/City <offsetMinutes>'. True/False, or None when blank
+    or unparseable (an old browser without Intl). UTC/Etc zones count as
+    unknown, not foreign."""
+    zone = (tz_value or "").strip().split(" ")[0]
+    if not zone or zone.startswith(("Etc/", "UTC", "GMT")) or zone in ("Zulu", "Universal"):
+        return None
+    if "/" not in zone and zone not in US_ZONES:
+        return None  # bare abbreviations we do not know: unknown, not foreign
+    return zone in US_ZONES
+
+
+def lang_is_english(lang_value) -> Optional[bool]:
+    v = (lang_value or "").strip().lower()
+    if not v:
+        return None
+    return v.split("-")[0].split("_")[0] == "en"
+
+
+def ua_platform(ua) -> Optional[str]:
+    """'ios' | 'android' | 'desktop' | None from a user agent string."""
+    u = (ua or "").lower()
+    if not u:
+        return None
+    if "iphone" in u or "ipad" in u or "ipod" in u:
+        return "ios"
+    if "android" in u:
+        return "android"
+    if any(k in u for k in ("windows nt", "macintosh", "x11", "cros", "linux x86")):
+        return "desktop"
+    return None
+
+
+def device_mismatch(ua, declared_code) -> Optional[str]:
+    """Reason when the browser contradicts the declared device; None otherwise.
+    A desktop browser is not by itself fraud (someone may screen on a laptop),
+    so it is one soft flag; an Android UA declaring iPhone is the same weight."""
+    plat = ua_platform(ua)
+    declared = DEVICE_CODES.get(str(declared_code or "").strip())
+    if not plat or not declared:
+        return None
+    if plat == "desktop":
+        return f"device_mismatch: screener filled from a desktop browser while declaring {declared}"
+    if plat != declared:
+        return f"device_mismatch: browser is {plat} but declared device is {declared}"
+    return None
+
+
+def find_fingerprint_matches(record: dict, roster: Iterable[dict]) -> list:
+    """Prior records with the same browser fingerprint (non-empty, >= 32 chars).
+    Same shape as find_duplicates()."""
+    fp = (record.get(F_FINGERPRINT) or "").strip().lower()
+    if len(fp) < 32:
+        return []
+    me = record.get("record_id")
+    my_name = normalize_name(record.get("subj_first_name"), record.get("subj_last_name"), record.get("subj_name_first_last"))
+    out = []
+    for r in roster:
+        if r.get("record_id") == me or (r.get(F_FINGERPRINT) or "").strip().lower() != fp:
+            continue
+        their_name = normalize_name(r.get("subj_first_name"), r.get("subj_last_name"), r.get("subj_name_first_last"))
+        other = bool(my_name) and bool(their_name) and my_name != their_name
+        out.append({"record_id": r.get("record_id"), "matched_on": ["fingerprint"],
+                    "same_name": not other, "unnamed": not their_name})
+    return out
 
 
 def email_digit_count(raw) -> int:
@@ -571,6 +680,33 @@ def evaluate_record(record: dict, roster: Iterable[dict], *, first_names: Iterab
                     fields[F_IP_TYPE] = str(intel["type"])[:40]
                 if intel.get("proxy") or str(intel.get("type") or "").lower() in IP_PROXY_TYPES:
                     flags["ip_proxy"] = f"ip_proxy: consent IP is a {intel.get('type') or 'proxy'} address"
+
+    # --- browser signals (hidden survey fields) -----------------------------
+    tz_us = tz_is_us(record.get(F_TZ))
+    if tz_us is not None:
+        fields[F_TZ_NON_US] = "0" if tz_us else "1"
+        zone = (record.get(F_TZ) or "").split(" ")[0]
+        if not tz_us:
+            flags["tz_non_us"] = f"tz_non_us: browser clock is set to {zone}"
+        ip_country = fields.get(F_IP_COUNTRY)
+        if tz_us is False and ip_country in US_REGIONS:
+            flags["tz_ip_mismatch"] = f"tz_ip_mismatch: US IP ({ip_country}) but browser clock set to {zone}"
+    if lang_is_english(record.get(F_LANG)) is False:
+        flags["lang_non_en"] = f"lang_non_en: browser language is {str(record.get(F_LANG)).strip()[:20]}"
+    dm = device_mismatch(record.get(F_UA), record.get("subj_device_type") or record.get("device_type"))
+    if dm:
+        flags["device_mismatch"] = dm
+    fps = find_fingerprint_matches(record, roster)
+    if fps:
+        fields[F_FP_RECORDS] = ",".join(str(d["record_id"]) for d in fps)[:200]
+        other = [d for d in fps if not d["same_name"]]
+        named_same = [d for d in fps if d["same_name"] and not d.get("unnamed")]
+        if other:
+            flags["fingerprint_other_name"] = ("fingerprint_other_name: same browser as record(s) "
+                                               + ", ".join(str(d["record_id"]) for d in other) + " under a different name")
+        elif named_same:
+            flags["fingerprint_same_name"] = ("fingerprint_same_name: same browser and name as record(s) "
+                                              + ", ".join(str(d["record_id"]) for d in named_same))
 
     # --- duplicates ---------------------------------------------------------
     dups = find_duplicates(record, roster)
