@@ -188,7 +188,13 @@ RECORD_FIELDS = (
     F_IP_PAYLOAD, F_TZ, F_LANG, F_UA, F_SCREEN, F_FINGERPRINT,
 )
 ROSTER_FIELDS = ("record_id", "otp_phone", "subj_phone", "subj_email",
-                 "subj_first_name", "subj_last_name", "subj_name_first_last", F_FINGERPRINT)
+                 "subj_first_name", "subj_last_name", "subj_name_first_last", F_FINGERPRINT, F_IP_PAYLOAD)
+
+# Browser values the landing page may send to /api/screener/ip-check; they ride
+# inside the signed payload and are read back here when the plain fr_* hidden
+# fields are blank. Keys are short to keep the survey-link prefill URL small.
+PAYLOAD_BROWSER_KEYS = {"tz": F_TZ, "lang": F_LANG, "ua": F_UA, "scr": F_SCREEN, "fp": F_FINGERPRINT}
+PAYLOAD_MAX_LEN = {"tz": 60, "lang": 20, "ua": 250, "scr": 30, "fp": 64, "src": 120}
 
 # REDCap codes on subj_device_type / device_type: 0 = iOS, 1 = Android.
 DEVICE_CODES = {"0": "ios", "1": "android"}
@@ -340,17 +346,27 @@ def device_mismatch(ua, declared_code) -> Optional[str]:
     return None
 
 
-def find_fingerprint_matches(record: dict, roster: Iterable[dict]) -> list:
-    """Prior records with the same browser fingerprint (non-empty, >= 32 chars).
-    Same shape as find_duplicates()."""
+def record_fingerprint(record: dict, secret: Optional[str] = None) -> str:
+    """Fingerprint from the plain hidden field, else from the signed payload
+    (landing-page capture). '' when absent or shorter than 32 hex chars."""
     fp = (record.get(F_FINGERPRINT) or "").strip().lower()
     if len(fp) < 32:
+        payload = verify_ip_payload(record.get(F_IP_PAYLOAD), secret=secret, max_age_hours=None) or {}
+        fp = str(payload.get("fp") or "").strip().lower()
+    return fp if len(fp) >= 32 else ""
+
+
+def find_fingerprint_matches(record: dict, roster: Iterable[dict], secret: Optional[str] = None) -> list:
+    """Prior records with the same browser fingerprint (non-empty, >= 32 chars),
+    read from fr_fingerprint or from the signed payload. Same shape as find_duplicates()."""
+    fp = record_fingerprint(record, secret)
+    if not fp:
         return []
     me = record.get("record_id")
     my_name = normalize_name(record.get("subj_first_name"), record.get("subj_last_name"), record.get("subj_name_first_last"))
     out = []
     for r in roster:
-        if r.get("record_id") == me or (r.get(F_FINGERPRINT) or "").strip().lower() != fp:
+        if r.get("record_id") == me or record_fingerprint(r, secret) != fp:
             continue
         their_name = normalize_name(r.get("subj_first_name"), r.get("subj_last_name"), r.get("subj_name_first_last"))
         other = bool(my_name) and bool(their_name) and my_name != their_name
@@ -662,9 +678,18 @@ def evaluate_record(record: dict, roster: Iterable[dict], *, first_names: Iterab
     if contact and contact != otp:
         _phone_checks("contact", record.get("subj_phone"), F_CONTACT_LINE_TYPE, False)
 
-    # --- IP (signed payload from the survey page) ---------------------------
+    # --- IP + browser values (signed payload from the survey or landing page) --
     payload = verify_ip_payload(record.get(F_IP_PAYLOAD), secret=ip_secret, max_age_hours=None)
     if payload:
+        # Landing-page capture: the payload carries tz/lang/ua/scr/fp. Copy them
+        # into the plain fields when those are blank so one code path follows.
+        record = dict(record)
+        for key, fname in PAYLOAD_BROWSER_KEYS.items():
+            if payload.get(key) and not (record.get(fname) or "").strip():
+                record[fname] = str(payload[key])
+                fields[fname] = str(payload[key])[:PAYLOAD_MAX_LEN[key]]
+        if payload.get("src"):
+            res.lookups["ad_source"] = payload["src"]
         ip = payload.get("ip") or ""
         res.lookups["ip_payload"] = payload
         if ip and not is_private_ip(ip):
@@ -696,7 +721,7 @@ def evaluate_record(record: dict, roster: Iterable[dict], *, first_names: Iterab
     dm = device_mismatch(record.get(F_UA), record.get("subj_device_type") or record.get("device_type"))
     if dm:
         flags["device_mismatch"] = dm
-    fps = find_fingerprint_matches(record, roster)
+    fps = find_fingerprint_matches(record, roster, secret=ip_secret)
     if fps:
         fields[F_FP_RECORDS] = ",".join(str(d["record_id"]) for d in fps)[:200]
         other = [d for d in fps if not d["same_name"]]

@@ -119,6 +119,68 @@ page; it only files it with the record.
 Use `@HIDDEN-SURVEY`, not `@HIDDEN`: the former hides the row but keeps the
 input in the form, which the script needs.
 
+### 3c. Landing-page capture (preferred; replaces 3 and 3b)
+
+All recruitment ads point at the study landing page, and the landing page
+links to the REDCap public survey. Doing the capture there means **no script
+inside REDCap at all** and **one hidden field** instead of six: the page asks
+our endpoint for a signed payload that carries the IP verdict and the browser
+values together, then appends it to the survey link as a prefill parameter.
+
+What the landing page does, on the click of the "Start screener" button (or
+on page load, so the link is ready):
+
+```js
+// 1. collect browser values (all already visible to any web page)
+const tz   = (Intl.DateTimeFormat().resolvedOptions().timeZone || '') + ' ' + new Date().getTimezoneOffset();
+const lang = navigator.language || '';
+const ua   = (navigator.userAgent || '').slice(0, 250);
+const scr  = `${screen.width}x${screen.height}x${window.devicePixelRatio || 1}`;
+const src  = location.search.slice(1, 121);           // fbclid / utm_* from the ad link, verbatim
+
+// 2. ask the study backend for one signed token (GET, no cookies, 4 s timeout)
+const qs = new URLSearchParams({ tz, lang, ua, scr, src });
+const ctl = new AbortController(); setTimeout(() => ctl.abort(), 4000);
+let payload = '';
+try {
+  const r = await fetch(`https://BACKEND_HOST/api/screener/ip-check?${qs}`, { signal: ctl.signal, credentials: 'omit' });
+  payload = (await r.json()).payload || '';
+} catch (_) { /* never block the applicant */ }
+
+// 3. send them to REDCap with the token prefilled into the hidden field
+const survey = new URL('https://REDCAP_PUBLIC_SURVEY_URL');   // the existing public link, with its s= hash
+if (payload) survey.searchParams.set('fr_ip_payload', payload);
+location.href = survey.toString();
+```
+
+Contract of `GET /api/screener/ip-check`:
+
+| query param | max | meaning |
+|---|---|---|
+| `tz` | 60 | IANA zone + UTC offset minutes |
+| `lang` | 20 | `navigator.language` |
+| `ua` | 250 | user agent |
+| `scr` | 30 | width x height x pixel ratio |
+| `fp` | 64 | optional client-side SHA-256; computed server-side from tz/lang/ua/scr when absent |
+| `src` | 120 | the ad query string (fbclid, utm_*) for per-ad-set fraud rates |
+
+Response: `{"payload": "<base64url json>.<hmac>"}`, about 350 characters, no
+verdict visible to the browser. The server adds the caller's IP, country and
+proxy type. CORS is allowed for the origins in `APPLICANT_REVIEW_CORS_ORIGINS`,
+which must include the landing page's origin.
+
+REDCap side with this option: only `fr_ip_payload` (text, `@HIDDEN-SURVEY`,
+on the **first page** of the `verification` survey, since URL prefill applies
+to the first page of the first survey) plus the staff-only review fields. The
+backend copies tz/lang/ua/screen/fingerprint out of the payload into the
+`fr_tz` … `fr_fingerprint` fields if they exist, so reports still work, but
+they are optional.
+
+Caveats: an applicant who reaches REDCap without passing through the landing
+page has no payload, which the module treats as unknown, not as a flag; so
+every ad and QR code must point at the landing page. The payload is signed,
+so editing the URL by hand invalidates it rather than forging it.
+
 ## 4. Backend configuration (when integrating)
 
 | env / secret | purpose |
@@ -134,7 +196,10 @@ input in the form, which the script needs.
 Integration steps, in order (each is a separate reviewed change):
 
 1. `app.include_router(applicant_review_router.router)` **and** exempt
-   `/api/screener/` from the campus IP-whitelist middleware in the same commit.
+   `/api/screener/` from the campus IP-whitelist middleware in the same commit;
+   set `APPLICANT_REVIEW_CORS_ORIGINS` to the landing-page origin and
+   `APPLICANT_REVIEW_IP_SECRET` in Secret Manager. Hand §3c to the landing-page
+   developer.
 2. In the DET handler, when `instrument in applicant_review.TRIGGER_INSTRUMENTS`,
    call `applicant_review.run_review(record_id, config=config)` in a background
    thread (it must never delay or fail the existing qualify / safety-plan /

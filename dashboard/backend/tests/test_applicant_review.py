@@ -277,6 +277,25 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(r2.score, 0)
         self.assertEqual(r2.fields[ar.F_FP_RECORDS], "64")
 
+    def test_landing_page_payload_carries_browser_values(self):
+        fp = "d" * 64
+        p = ar.sign_ip_payload({"ip": "96.63.217.74", "t": 1, "country": "US", "proxy": False, "type": "Residential",
+                                "tz": "Asia/Lagos -60", "lang": "fr-FR", "ua": "Mozilla/5.0 (Windows NT 10.0) Chrome/120",
+                                "scr": "1920x1080x1", "fp": fp, "src": "fbclid=abc&utm_campaign=MA02-1"}, SECRET)
+        prior = rec("70", otp="9995550100", email="z@gmail.com", first="Alpha", last="One",
+                    fr_ip_payload=ar.sign_ip_payload({"ip": "1.1.1.1", "t": 1, "fp": fp}, SECRET))
+        r = self.ev(rec("71", first="Beta", last="Two", subj_device_type="0", fr_ip_payload=p), [prior])
+        self.assertEqual(set(r.flags), {"tz_non_us", "tz_ip_mismatch", "lang_non_en", "device_mismatch", "fingerprint_other_name"})
+        self.assertEqual(r.fields[ar.F_TZ], "Asia/Lagos -60")
+        self.assertEqual(r.fields[ar.F_FINGERPRINT], fp)
+        self.assertEqual(r.fields[ar.F_FP_RECORDS], "70")
+        self.assertEqual(r.lookups["ad_source"], "fbclid=abc&utm_campaign=MA02-1")
+
+    def test_plain_fields_win_over_payload(self):
+        p = ar.sign_ip_payload({"ip": "96.63.217.74", "t": 1, "tz": "Asia/Lagos -60"}, SECRET)
+        r = self.ev(rec("72", fr_tz="America/New_York 300", fr_ip_payload=p))
+        self.assertNotIn("tz_non_us", r.flags)
+
     def test_disposable_email_holds(self):
         r = self.ev(rec("40", email="x@mailinator.com"), disposable_domains={"mailinator.com"})
         self.assertEqual(set(r.flags), {"email_disposable"})

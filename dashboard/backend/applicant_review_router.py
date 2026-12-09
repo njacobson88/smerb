@@ -1,4 +1,5 @@
-"""Consent-time IP check for the REDCap verification survey.
+"""Consent-time IP + browser check, called from the recruitment landing page
+(or from a script on the REDCap verification survey).
 
 NOT WIRED IN: main.py does not include this router yet. When it does, two
 things must happen at the same time: `app.include_router(router)` and the
@@ -13,6 +14,7 @@ docs/applicant_review_redcap.md, which fetches this endpoint and stores the
 verifies the signature and reads ip/country/type from it, so no second
 lookup is needed at DET time.
 """
+import hashlib
 import os
 import time
 
@@ -64,6 +66,17 @@ async def ip_check(request: Request):
     origin = request.headers.get("Origin", "")
     ip = caller_address(request)
     data = {"ip": ip, "t": int(time.time())}
+    # Optional browser values from the landing page (see docs §3c). Truncated,
+    # and the fingerprint is computed here from them when the page sends none,
+    # so a page that only forwards raw values still yields a comparable hash.
+    q = request.query_params
+    for key, max_len in ar.PAYLOAD_MAX_LEN.items():
+        v = (q.get(key) or "").strip()
+        if v:
+            data[key] = v[:max_len]
+    if "fp" not in data and any(k in data for k in ("tz", "lang", "ua", "scr")):
+        raw = "|".join(data.get(k, "") for k in ("tz", "lang", "ua", "scr"))
+        data["fp"] = hashlib.sha256(raw.encode()).hexdigest()
     if ip and not ar.is_private_ip(ip):
         intel = ar.proxycheck_ip(ip, os.getenv("PROXYCHECK_API_KEY", ""))
         if not intel.get("error"):
