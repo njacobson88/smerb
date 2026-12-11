@@ -302,7 +302,9 @@ def tz_is_us(tz_value) -> Optional[bool]:
     """fr_tz holds 'Area/City <offsetMinutes>'. True/False, or None when blank
     or unparseable (an old browser without Intl). UTC/Etc zones count as
     unknown, not foreign."""
-    zone = (tz_value or "").strip().split(" ")[0]
+    # Accept "Area/City 300", "Area/City|300", "Area/City,300" or a bare zone.
+    m = re.match(r"\s*([A-Za-z_+\-]+(?:/[A-Za-z0-9_+\-]+)*)", tz_value or "")
+    zone = m.group(1) if m else ""
     if not zone or zone.startswith(("Etc/", "UTC", "GMT")) or zone in ("Zulu", "Universal"):
         return None
     if "/" not in zone and zone not in US_ZONES:
@@ -710,7 +712,7 @@ def evaluate_record(record: dict, roster: Iterable[dict], *, first_names: Iterab
     tz_us = tz_is_us(record.get(F_TZ))
     if tz_us is not None:
         fields[F_TZ_NON_US] = "0" if tz_us else "1"
-        zone = (record.get(F_TZ) or "").split(" ")[0]
+        zone = re.split(r"[\s|,]", (record.get(F_TZ) or "").strip(), 1)[0]
         if not tz_us:
             flags["tz_non_us"] = f"tz_non_us: browser clock is set to {zone}"
         ip_country = fields.get(F_IP_COUNTRY)

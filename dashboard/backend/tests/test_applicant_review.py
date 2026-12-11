@@ -111,6 +111,10 @@ class BrowserSignals(unittest.TestCase):
         self.assertFalse(ar.tz_is_us("Europe/London 0"))
         self.assertTrue(ar.tz_is_us("America/Indiana/Indianapolis 300"))
         self.assertTrue(ar.tz_is_us("US/Eastern 300"))
+        # the landing page sends "zone|offset"
+        self.assertTrue(ar.tz_is_us("America/Indiana/Indianapolis|300"))
+        self.assertFalse(ar.tz_is_us("Europe/Berlin|-60"))
+        self.assertTrue(ar.tz_is_us("America/New_York"))
         self.assertIsNone(ar.tz_is_us(""))
         self.assertIsNone(ar.tz_is_us("UTC 0"))
         self.assertIsNone(ar.tz_is_us("Etc/GMT+5 300"))
