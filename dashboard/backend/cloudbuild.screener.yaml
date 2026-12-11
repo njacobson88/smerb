@@ -1,0 +1,10 @@
+# Build the standalone screener-check image from Dockerfile.screener.
+# Used by scripts/deploy_screener_service.sh (gcloud builds submit --config).
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "Dockerfile.screener", "-t", "$_IMAGE", "."]
+images: ["$_IMAGE"]
+substitutions:
+  _IMAGE: us-central1-docker.pkg.dev/r01-redditx-suicide/cloud-run-source-deploy/socialscope-screener-check:latest
+options:
+  logging: CLOUD_LOGGING_ONLY

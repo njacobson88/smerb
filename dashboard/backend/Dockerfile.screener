@@ -1,0 +1,13 @@
+# Standalone public screener-check service (see screener_service.py).
+# Same code tree as the dashboard API, different entrypoint, NO credentials:
+# the image is identical except for CMD, the difference is what the Cloud Run
+# service's environment contains (only the HMAC key + CORS origins).
+FROM python:3.11-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y gcc && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+ENV PORT=8080
+EXPOSE 8080
+CMD ["sh", "-c", "uvicorn screener_service:app --host 0.0.0.0 --port ${PORT} --proxy-headers --no-server-header"]

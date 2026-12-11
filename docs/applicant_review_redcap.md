@@ -143,7 +143,7 @@ const qs = new URLSearchParams({ tz, lang, ua, scr, src });
 const ctl = new AbortController(); setTimeout(() => ctl.abort(), 4000);
 let payload = '';
 try {
-  const r = await fetch(`https://BACKEND_HOST/api/screener/ip-check?${qs}`, { signal: ctl.signal, credentials: 'omit' });
+  const r = await fetch(`https://SCREENER_CHECK_HOST/api/screener/ip-check?${qs}`, { signal: ctl.signal, credentials: 'omit' });
   payload = (await r.json()).payload || '';
 } catch (_) { /* never block the applicant */ }
 
@@ -164,9 +164,11 @@ Contract of `GET /api/screener/ip-check`:
 | `fp` | 64 | optional client-side SHA-256; computed server-side from tz/lang/ua/scr when absent |
 | `src` | 120 | the ad query string (fbclid, utm_*) for per-ad-set fraud rates |
 
-Response: `{"payload": "<base64url json>.<hmac>"}`, about 350 characters, no
-verdict visible to the browser. The server adds the caller's IP, country and
-proxy type. CORS is allowed for the origins in `APPLICANT_REVIEW_CORS_ORIGINS`,
+Response: `{"payload": "<base64url json>.<hmac>"}`, about 300 characters. It
+carries only connection facts (IP as seen by Google, plus the browser values);
+country/proxy are looked up later, server side, so nothing in it tells the
+applicant how they were judged. The endpoint lives on its own Cloud Run
+service (§3d), so `BACKEND_HOST` here is the screener-check service's host. CORS is allowed for the origins in `APPLICANT_REVIEW_CORS_ORIGINS`,
 which must include the landing page's origin.
 
 REDCap side with this option: only `fr_ip_payload` (text, `@HIDDEN-SURVEY`,
@@ -180,6 +182,64 @@ Caveats: an applicant who reaches REDCap without passing through the landing
 page has no payload, which the module treats as unknown, not as a flag; so
 every ad and QR code must point at the landing page. The payload is signed,
 so editing the URL by hand invalidates it rather than forging it.
+
+## 3d. Security review of the public endpoint (2026-12-11)
+
+The PI asked for extra care before opening anything to the internet. Findings
+and the resulting design:
+
+1. **Separate service, not a hole in the dashboard gate.** The endpoint runs
+   as its own Cloud Run service (`screener_service.py`, `Dockerfile.screener`,
+   `scripts/deploy_screener_service.sh`), with no Firestore, REDCap, Twilio or
+   Graph credentials in its environment. The dashboard API's whitelist
+   middleware is NOT modified. Compromise of the public process exposes
+   nothing about participants.
+2. **No verdict leaves the server.** The payload is signed, not encrypted, so
+   an applicant can base64-decode it. An earlier draft put country/proxy/risk
+   in it, which would have told a scammer which exit node passed. The endpoint
+   now records only the connection facts (IP, time zone, language, UA, screen,
+   fingerprint, ad source); the reputation lookup runs at DET time, server to
+   server, so the third-party quota is also unreachable from the internet.
+3. **Real client address = LAST X-Forwarded-For hop** (Google's front end
+   appends it). The first hop is client-supplied. Rate limiting keys on the same
+   address, so spoofing the first hop neither escapes the bucket nor forges the IP.
+4. **Surface:** exactly two routes (`/healthz`, `/api/screener/ip-check`),
+   GET/OPTIONS only (405 otherwise), no docs/openapi, 404 for everything else
+   before any handler runs. Inputs truncated to fixed lengths, never reflected,
+   never logged by the app (Cloud Run request logs still record the query
+   string; the values are not PII). `Cache-Control: no-store`, `nosniff`,
+   `Referrer-Policy: no-referrer`.
+5. **CORS:** exact-origin allow-list, no wildcard (the deploy script refuses
+   one), no credentials. Any other origin gets no header, so its page cannot
+   read the response (the request still completes; it is harmless).
+6. **Rate limit** 30/minute per client address; `--max-instances=3`,
+   256 Mi, 10 s timeout cap the cost of a flood. Stateless: writes nothing.
+7. **Forging / replay:** without the 48-byte key a payload cannot be minted;
+   the service refuses to start if the key is shorter than 32 chars. Replaying
+   one's own payload onto several records only creates fingerprint/IP
+   duplicates, which is itself a flag.
+8. Unit tests: `tests/test_screener_service.py` (10) cover each property above.
+
+**Pre-existing findings in the dashboard API** (found while reviewing; not
+changed yet, PI to decide):
+
+- The Dartmouth gate reads the FIRST X-Forwarded-For hop. A request with
+  `X-Forwarded-For: 129.170.1.1` passes the gate from anywhere (verified
+  2026-12-11: spoofed request reached the auth layer and got 401 instead of
+  403). Every data route still requires a Firebase login, so this is a
+  defense-in-depth failure, not a data exposure; but `/api/admin/init` relies
+  on the gate alone (it only acts when `dashboard_users` is empty, which it is
+  not) and the debug routes rely on gate + dev-mode flag. Fix: use the last hop.
+- The gate has no IPv6 ranges. Dartmouth owns `2604:5f00::/32` (ARIN
+  DART-NET) and Cloud Run is dual-stack, so a browser that connects over IPv6
+  from campus or VPN is refused. This is the intermittent "Dartmouth Network
+  Required" the PI saw on VPN on 2026-12-11. Fix: add that prefix.
+- `REDCAP_DET_SECRET` must be confirmed set in production (the DET endpoint is
+  public; without the secret only a `project_id` match that is skipped when
+  the field is absent protects it).
+- Two `/api/admin/...` routes (`conference-config`, `safety-plan/sync/{id}`)
+  require a login but not the admin role. Secret comparisons are not
+  constant-time. Scheduler secret check has no "is it set" guard.
 
 ## 4. Backend configuration (when integrating)
 
@@ -195,11 +255,12 @@ so editing the URL by hand invalidates it rather than forging it.
 
 Integration steps, in order (each is a separate reviewed change):
 
-1. `app.include_router(applicant_review_router.router)` **and** exempt
-   `/api/screener/` from the campus IP-whitelist middleware in the same commit;
-   set `APPLICANT_REVIEW_CORS_ORIGINS` to the landing-page origin and
-   `APPLICANT_REVIEW_IP_SECRET` in Secret Manager. Hand §3c to the landing-page
-   developer.
+1. Create the `applicant-review-ip-secret` in Secret Manager, deploy the
+   separate service with `scripts/deploy_screener_service.sh "<landing origin>"`,
+   run the post-deploy checks it prints, give the landing-page developer the new
+   service URL (NOT the dashboard API URL). The dashboard API is untouched
+   except for receiving the same secret via `--update-secrets` so it can verify
+   payloads at DET time.
 2. In the DET handler, when `instrument in applicant_review.TRIGGER_INSTRUMENTS`,
    call `applicant_review.run_review(record_id, config=config)` in a background
    thread (it must never delay or fail the existing qualify / safety-plan /

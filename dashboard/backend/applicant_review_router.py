@@ -1,22 +1,38 @@
-"""Consent-time IP + browser check, called from the recruitment landing page
-(or from a script on the REDCap verification survey).
+"""Public endpoint that fingerprints the applicant's connection for the fraud
+review: GET /api/screener/ip-check.
 
-NOT WIRED IN: main.py does not include this router yet. When it does, two
-things must happen at the same time: `app.include_router(router)` and the
-campus IP-whitelist middleware must exempt `/api/screener/` (applicants are
-never on the campus network). Nothing here needs dashboard auth: the only
-data it returns is about the caller's own connection, signed so the applicant
-cannot forge it into the hidden REDCap field.
+Who calls it: the recruitment landing page, from the applicant's browser, right
+before it sends them to the REDCap screener. It returns one signed, opaque
+string that the page appends to the survey link as ?fr_ip_payload=…; the
+backend later verifies the signature at Data Entry Trigger time and runs the
+IP reputation lookup THEN, server to server.
 
-Flow: a descriptive field on the verification survey runs the snippet in
-docs/applicant_review_redcap.md, which fetches this endpoint and stores the
-`payload` string into the hidden field fr_ip_payload. evaluate_record() later
-verifies the signature and reads ip/country/type from it, so no second
-lookup is needed at DET time.
+Threat model (reviewed 2026-12-11, PI asked for extra care because this is the
+only public, unauthenticated route in the study's stack besides webhooks):
+
+  * It runs in its OWN Cloud Run service (screener_service.py), with no
+    Firestore, REDCap, Twilio or Graph credentials in its environment. The
+    only secret it holds is the HMAC key. Compromise of this process exposes
+    nothing about participants.
+  * It returns facts about the caller's own connection only, and NO verdict.
+    The payload is signed, not encrypted, so anything in it is readable by the
+    applicant; therefore country / proxy / risk are NOT computed here. (An
+    earlier draft did the lookup here, which would have told a scammer which
+    exit node passed.) Doing the lookup at DET time also keeps the third-party
+    quota unreachable from the public internet.
+  * The IP is the LAST X-Forwarded-For hop (the one Google's front end appends),
+    never the first (client-supplied).
+  * Inputs are bounded (PAYLOAD_MAX_LEN), never reflected into HTML, never
+    logged. GET and OPTIONS only. CORS allows exactly the configured origins,
+    without credentials. Per-IP rate limit. Stateless: writes nothing anywhere.
+  * Forging: without the key a client cannot mint a payload. Replaying one's own
+    payload onto several records only creates fingerprint/IP duplicates, which
+    is itself a flag.
 """
 import hashlib
 import os
 import time
+from typing import Optional
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -25,29 +41,44 @@ import applicant_review as ar
 
 router = APIRouter(prefix="/api/screener", tags=["screener"])
 
-# The survey is served by the institution's REDCap host; the browser calls us
-# cross-origin, so the host must be allow-listed here (env var, comma-separated).
-ALLOWED_ORIGINS = {o.strip() for o in os.getenv("APPLICANT_REVIEW_CORS_ORIGINS", "").split(",") if o.strip()}
+# Exact origins (scheme + host[:port]) allowed to read the response. Comma-separated.
+# Empty = no browser may read it (the request still succeeds server-side).
+ALLOWED_ORIGINS = frozenset(o.strip().rstrip("/") for o in os.getenv("APPLICANT_REVIEW_CORS_ORIGINS", "").split(",") if o.strip())
 
 
 def caller_address(request: Request) -> str:
-    """Cloud Run appends the connecting peer to X-Forwarded-For, so the LAST
-    entry is the address Google actually saw; earlier entries are whatever the
-    caller chose to send and must not be trusted."""
+    """Cloud Run's front end APPENDS the connecting peer to X-Forwarded-For, so
+    the LAST entry is the address Google saw. Earlier entries are whatever the
+    caller chose to send and must never be trusted (the dashboard's own gate
+    was found reading the first hop on 2026-12-11; see docs)."""
     fwd = request.headers.get("X-Forwarded-For", "")
-    if fwd:
-        parts = [p.strip() for p in fwd.split(",") if p.strip()]
-        if parts:
-            return parts[-1]
+    parts = [p.strip() for p in fwd.split(",") if p.strip()]
+    if parts:
+        return parts[-1]
     return request.client.host if request.client else ""
 
 
 def _cors(resp: JSONResponse, origin: str) -> JSONResponse:
-    if origin in ALLOWED_ORIGINS:
+    if origin and origin.rstrip("/") in ALLOWED_ORIGINS:
         resp.headers["Access-Control-Allow-Origin"] = origin
         resp.headers["Vary"] = "Origin"
     resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
+
+
+def build_payload(ip: str, params, now: Optional[int] = None) -> dict:
+    """Pure: the signed document. Browser values are truncated; the
+    fingerprint is computed server-side from them when the page sends none."""
+    data = {"ip": ip, "t": int(now if now is not None else time.time())}
+    for key, max_len in ar.PAYLOAD_MAX_LEN.items():
+        v = (params.get(key) or "").strip()
+        if v:
+            data[key] = v[:max_len]
+    if "fp" not in data and any(k in data for k in ("tz", "lang", "ua", "scr")):
+        raw = "|".join(data.get(k, "") for k in ("tz", "lang", "ua", "scr"))
+        data["fp"] = hashlib.sha256(raw.encode()).hexdigest()
+    return data
 
 
 @router.options("/ip-check")
@@ -55,35 +86,13 @@ async def ip_check_preflight(request: Request):
     resp = JSONResponse({})
     resp.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    resp.headers["Access-Control-Max-Age"] = "600"
     return _cors(resp, request.headers.get("Origin", ""))
 
 
 @router.get("/ip-check")
 async def ip_check(request: Request):
-    """Return a signed, compact description of the caller's address.
-    Never fails the survey: on any lookup error the payload still carries the
-    IP so staff can look it up by hand."""
-    origin = request.headers.get("Origin", "")
-    ip = caller_address(request)
-    data = {"ip": ip, "t": int(time.time())}
-    # Optional browser values from the landing page (see docs §3c). Truncated,
-    # and the fingerprint is computed here from them when the page sends none,
-    # so a page that only forwards raw values still yields a comparable hash.
-    q = request.query_params
-    for key, max_len in ar.PAYLOAD_MAX_LEN.items():
-        v = (q.get(key) or "").strip()
-        if v:
-            data[key] = v[:max_len]
-    if "fp" not in data and any(k in data for k in ("tz", "lang", "ua", "scr")):
-        raw = "|".join(data.get(k, "") for k in ("tz", "lang", "ua", "scr"))
-        data["fp"] = hashlib.sha256(raw.encode()).hexdigest()
-    if ip and not ar.is_private_ip(ip):
-        intel = ar.proxycheck_ip(ip, os.getenv("PROXYCHECK_API_KEY", ""))
-        if not intel.get("error"):
-            data.update(country=intel.get("country"), proxy=bool(intel.get("proxy")),
-                        type=intel.get("type"), risk=intel.get("risk"))
-        else:
-            data["error"] = intel["error"]
-    # The applicant sees only the opaque string; the browser never gets the
-    # verdict, so nothing on the page tells a scammer which flag they tripped.
-    return _cors(JSONResponse({"payload": ar.sign_ip_payload(data)}), origin)
+    """{"payload": "<base64url(json).hmac>"} describing the caller's own
+    connection. No verdict, no lookup, no state."""
+    data = build_payload(caller_address(request), request.query_params)
+    return _cors(JSONResponse({"payload": ar.sign_ip_payload(data)}), request.headers.get("Origin", ""))
