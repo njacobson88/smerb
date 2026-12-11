@@ -234,9 +234,14 @@ changed yet, PI to decide):
   DART-NET) and Cloud Run is dual-stack, so a browser that connects over IPv6
   from campus or VPN is refused. This is the intermittent "Dartmouth Network
   Required" the PI saw on VPN on 2026-12-11. Fix: add that prefix.
-- `REDCAP_DET_SECRET` must be confirmed set in production (the DET endpoint is
-  public; without the secret only a `project_id` match that is skipped when
-  the field is absent protects it).
+- `REDCAP_DET_SECRET` was NOT set in production. Fixed 2026-12-11: secret
+  `redcap-det-secret` in Secret Manager, appended as `?secret=` to the DET URL
+  in REDCap Project Setup first, then mounted on the dashboard API (rev 00167).
+  Verified: trigger-shaped POSTs with no/wrong/absent-project secret → 403
+  "Invalid secret"; with the secret → normal "ignored" response.
+- The first-hop / IPv6 gate problems were fixed the same day (rev 00166) and
+  verified from an outside address (Cloud Shell): 403 with and without forged
+  first hops; campus IPv6 passes.
 - Two `/api/admin/...` routes (`conference-config`, `safety-plan/sync/{id}`)
   require a login but not the admin role. Secret comparisons are not
   constant-time. Scheduler secret check has no "is it set" guard.
