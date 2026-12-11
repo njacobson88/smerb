@@ -70,6 +70,11 @@ DARTMOUTH_IP_RANGES = [
     # VPN ranges (when connected to Dartmouth VPN)
     "10.0.0.0/8",          # Private VPN range
     "76.23.192.0/18",      # Dartmouth VPN exit range
+    # Dartmouth's IPv6 allocation (ARIN DART-NET). Cloud Run is dual-stack, so a
+    # browser on campus/VPN often arrives over IPv6; without this range the gate
+    # refused those requests intermittently ("Dartmouth Network Required" on the
+    # VPN, 2026-12-11).
+    "2604:5f00::/32",
     # Local development
     "127.0.0.1/32",        # Localhost IPv4
     "::1/128",             # Localhost IPv6

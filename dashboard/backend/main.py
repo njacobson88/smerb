@@ -187,6 +187,23 @@ def is_ip_allowed(client_ip: str) -> bool:
         return False
 
 
+def real_client_ip(request: Request) -> str:
+    """The address Google's front end saw: the LAST X-Forwarded-For hop.
+
+    Cloud Run APPENDS the connecting peer to whatever X-Forwarded-For the
+    client sent, so the first entry is attacker-controlled. Until 2026-12-11
+    this read the first entry, and a request from anywhere carrying
+    `X-Forwarded-For: 129.170.1.1` passed the Dartmouth gate (verified: it
+    reached the auth layer and got 401 instead of 403). Firebase auth on every
+    data route kept that from exposing data, but the gate is meant to hold on
+    its own."""
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+    if hops:
+        return hops[-1]
+    return request.client.host if request.client else ""
+
+
 @app.middleware("http")
 async def dartmouth_ip_whitelist(request: Request, call_next):
     """Middleware to restrict access to Dartmouth IP ranges only."""
@@ -218,12 +235,7 @@ async def dartmouth_ip_whitelist(request: Request, call_next):
     if request.url.path.startswith("/api/internal/"):
         return await call_next(request)
 
-    # Get client IP (handle proxies)
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        client_ip = forwarded.split(",")[0].strip()
-    else:
-        client_ip = request.client.host
+    client_ip = real_client_ip(request)
 
     # Check if IP is allowed
     if not is_ip_allowed(client_ip):
