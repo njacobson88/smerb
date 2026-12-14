@@ -7369,15 +7369,26 @@ async def redcap_data_entry_trigger(request: Request):
                 logger.warning(f"[REDCap DET] No mapping for record {record_id}, cannot sync C-SSRS")
                 return {"status": "ignored", "reason": f"no app ID mapping for record {record_id}"}
 
-            result = sync_cssrs_from_redcap(
-                record_id=record_id,
-                instrument=instrument,
-                event_name=event_name or config.REDCAP_TRIGGER_EVENT,
-                participant_id=participant_id,
-                db=db,
-                config=config,
-                logger=logger,
-            )
+            # Weekly C-SSRS lives on a REPEATING event; the DET names the
+            # instance just saved. Without it the export's first answered
+            # instance (week 1) was synced every week (fixed 2026-12-14).
+            repeat_instance = form_data.get("redcap_repeat_instance") or None
+            try:
+                result = sync_cssrs_from_redcap(
+                    record_id=record_id,
+                    instrument=instrument,
+                    event_name=event_name or config.REDCAP_TRIGGER_EVENT,
+                    participant_id=participant_id,
+                    db=db,
+                    config=config,
+                    logger=logger,
+                    repeat_instance=repeat_instance,
+                )
+            except CssrsNoData as e:
+                # A survey page saved before any item was answered: nothing to
+                # sync yet (the next page save carries the answers).
+                logger.info(f"[REDCap DET] C-SSRS {instrument} record {record_id}: {e}")
+                return {"status": "ignored", "reason": "no answered C-SSRS items yet"}
 
             return result
 

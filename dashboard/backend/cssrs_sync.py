@@ -127,10 +127,47 @@ def _nonempty(val):
     return val.strip() if val and str(val).strip() else None
 
 
-def fetch_redcap_cssrs(record_id, instrument, event_name, config):
+def _instance_of(row):
+    """redcap_repeat_instance as an int (0 for the non-repeating base row)."""
+    try:
+        return int(str(row.get("redcap_repeat_instance", "") or "").strip() or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def select_cssrs_row(records, instrument, repeat_instance=None):
+    """Pick the one REDCap row to sync from a form export.
+
+    * Only rows with at least one answered item count (a blank row must never
+      overwrite a real assessment).
+    * On a REPEATING event (weekly C-SSRS) the export returns every instance.
+      The DET names the instance that was just saved -> use exactly that row.
+      Without an instance (backfill / repair) use the LATEST answered instance.
+      Until 2026-12-14 this took the FIRST answered row, i.e. week 1 forever.
+    """
+    fmap = _form_for(instrument)
+    answered = [r for r in records
+                if any(str(r.get(f, "")).strip() for f in (fmap["ideation"] + fmap["behavior"]))]
+    if not answered:
+        return None
+    if repeat_instance not in (None, "", 0, "0"):
+        try:
+            want = int(str(repeat_instance).strip())
+        except (TypeError, ValueError):
+            want = None
+        if want is not None:
+            for r in answered:
+                if _instance_of(r) == want:
+                    return r
+            return None   # that instance exists but has no answers yet
+    return max(answered, key=_instance_of)
+
+
+def fetch_redcap_cssrs(record_id, instrument, event_name, config, repeat_instance=None):
     """Fetch the C-SSRS form from REDCap. Requests the whole FORM (not a field
     list) so an unexpected/renamed field can never cause a 400 — robustness the
-    previous field-enumeration approach lacked."""
+    previous field-enumeration approach lacked. See select_cssrs_row for which
+    row of a repeating event is returned."""
     data = {
         "token": config.REDCAP_API_TOKEN,
         "content": "record",
@@ -154,11 +191,13 @@ def fetch_redcap_cssrs(record_id, instrument, event_name, config):
     # empty row used to write a blank assessment over `latest_screen` when the
     # post-qualify backfill asked for the screener on the interview event
     # (found 2026-12-11 on a participant whose screener item 1 was endorsed).
-    for r in records:
-        if any(str(r.get(f, "")).strip() for f in
-               (_form_for(instrument)["ideation"] + _form_for(instrument)["behavior"])):
-            return r
-    raise CssrsNoData(f"{instrument} has no answered items for record {record_id} on event {event_name or config.REDCAP_TRIGGER_EVENT}")
+    row = select_cssrs_row(records, instrument, repeat_instance)
+    if row is None:
+        raise CssrsNoData(
+            f"{instrument} has no answered items for record {record_id} on event "
+            f"{event_name or config.REDCAP_TRIGGER_EVENT}"
+            + (f" instance {repeat_instance}" if repeat_instance not in (None, "") else ""))
+    return row
 
 
 class CssrsNoData(Exception):
@@ -291,7 +330,7 @@ def build_cssrs_safety_alert(*, participant_id, instrument, label, severity,
 
 
 def sync_cssrs_from_redcap(record_id, instrument, event_name, participant_id, db, config, logger,
-                           fire_alert=True):
+                           fire_alert=True, repeat_instance=None, synced_by="redcap_trigger"):
     """Fetch C-SSRS from REDCap, transform, write to Firestore, and (when
     fire_alert) trigger a crisis alert if intent/plan/behavior is endorsed.
 
@@ -299,14 +338,17 @@ def sync_cssrs_from_redcap(record_id, instrument, event_name, participant_id, db
     display without re-firing escalations for assessments that were saved before
     the participant's app id existed. Real-time DET saves use fire_alert=True so
     a live crisis still escalates."""
-    redcap_data = fetch_redcap_cssrs(record_id, instrument, event_name, config)
+    redcap_data = fetch_redcap_cssrs(record_id, instrument, event_name, config,
+                                     repeat_instance=repeat_instance)
     cssrs = _transform_cssrs(redcap_data, instrument)
 
     cssrs["syncedAt"] = datetime.utcnow()
-    cssrs["syncedBy"] = "redcap_trigger"
+    cssrs["syncedBy"] = synced_by
     cssrs["redcapRecordId"] = record_id
     cssrs["redcapInstrument"] = instrument
     cssrs["redcapEvent"] = event_name
+    # Which instance of a repeating event this row is (None = not repeating).
+    cssrs["redcapRepeatInstance"] = _instance_of(redcap_data) or None
 
     participants_col = config.col("participants")
     p_ref = db.collection(participants_col).document(participant_id)
@@ -342,6 +384,12 @@ def sync_cssrs_from_redcap(record_id, instrument, event_name, participant_id, db
         # the onSafetyAlert trigger.
         ev = (event_name or "noevent").replace("/", "_").replace(" ", "_")
         alert_id = f"cssrs-{record_id}-{ev}-{instrument}"
+        # Each instance of a repeating event is its own timepoint: a week-5
+        # crisis must create a NEW alert doc (and re-fire onSafetyAlert), not
+        # overwrite week 2's.
+        inst = cssrs.get("redcapRepeatInstance")
+        if inst:
+            alert_id += f"-i{inst}"
         alert_doc = build_cssrs_safety_alert(
             participant_id=participant_id, instrument=instrument, label=label,
             severity=cssrs["severity"], crisis_trigger_fields=cssrs["crisisTriggerFields"],

@@ -42,7 +42,7 @@ limiter = Limiter(key_func=rr.caller_address)
 app = FastAPI(title="SocialScope screener check", docs_url=None, redoc_url=None, openapi_url=None)
 app.state.limiter = limiter
 
-ROUTES = {"/api/screener/ip-check", "/healthz"}
+ROUTES = {"/api/screener/ip-check", "/api/screener/healthz"}
 
 
 @app.exception_handler(RateLimitExceeded)
@@ -65,7 +65,7 @@ async def _harden(request: Request, call_next):
     return resp
 
 
-@app.get("/healthz")
+@app.get("/api/screener/healthz")   # not /healthz: the run.app frontend answers that path itself (404)
 async def healthz():
     return {"ok": True}
 

@@ -216,3 +216,45 @@ class TestBuildCssrsSafetyAlert(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSelectCssrsRow(unittest.TestCase):
+    """Repeating weekly event: sync the instance the DET named, never week 1
+    forever, never a blank row (2026-12-14)."""
+
+    def _wk(self, instance, **items):
+        row = {"redcap_repeat_instance": instance}
+        row.update(items)
+        return row
+
+    def test_blank_rows_only_returns_none(self):
+        rows = [self._wk(1), self._wk(2)]
+        self.assertIsNone(c.select_cssrs_row(rows, c.CSSRS_WEEKLY_INSTRUMENT))
+        self.assertIsNone(c.select_cssrs_row(rows, c.CSSRS_WEEKLY_INSTRUMENT, repeat_instance="2"))
+
+    def test_det_instance_is_used_exactly(self):
+        rows = [self._wk(1, cssrs_scr_1cssrs_wkly="1"),
+                self._wk(2, cssrs_scr_1cssrs_wkly="0"),
+                self._wk(3, cssrs_scr_4cssrs_wkly="1")]
+        self.assertEqual(c._instance_of(c.select_cssrs_row(rows, c.CSSRS_WEEKLY_INSTRUMENT, "2")), 2)
+        self.assertEqual(c._instance_of(c.select_cssrs_row(rows, c.CSSRS_WEEKLY_INSTRUMENT, 3)), 3)
+
+    def test_det_instance_without_answers_returns_none_not_another_week(self):
+        rows = [self._wk(1, cssrs_scr_1cssrs_wkly="1"), self._wk(2)]
+        self.assertIsNone(c.select_cssrs_row(rows, c.CSSRS_WEEKLY_INSTRUMENT, "2"))
+
+    def test_no_instance_picks_latest_answered_not_first(self):
+        rows = [self._wk(1, cssrs_scr_1cssrs_wkly="1"),
+                self._wk(2, cssrs_scr_1cssrs_wkly="0"),
+                self._wk(3)]                       # week 3 opened, nothing answered
+        self.assertEqual(c._instance_of(c.select_cssrs_row(rows, c.CSSRS_WEEKLY_INSTRUMENT)), 2)
+
+    def test_non_repeating_single_row(self):
+        rows = [{"cssrs_scr_1": "1", "redcap_repeat_instance": ""}]
+        self.assertIs(c.select_cssrs_row(rows, c.CSSRS_SCREEN_INSTRUMENT), rows[0])
+        self.assertIsNone(c.select_cssrs_row([{"cssrs_scr_1": ""}], c.CSSRS_SCREEN_INSTRUMENT))
+
+    def test_instance_of_tolerates_garbage(self):
+        self.assertEqual(c._instance_of({}), 0)
+        self.assertEqual(c._instance_of({"redcap_repeat_instance": "x"}), 0)
+        self.assertEqual(c._instance_of({"redcap_repeat_instance": " 4 "}), 4)

@@ -58,7 +58,7 @@ URL=$(gcloud run services describe "$SERVICE" --region="$REGION" --project="$PRO
 echo ""
 echo "Deployed: $URL"
 echo "Post-deploy checks (run these and paste results in the PR / memory):"
-echo "  curl -s -o /dev/null -w '%{http_code}\\n' $URL/healthz                       # 200"
+echo "  curl -s -o /dev/null -w '%{http_code}\\n' $URL/api/screener/healthz                       # 200"
 echo "  curl -s -o /dev/null -w '%{http_code}\\n' $URL/api/participants              # 404"
 echo "  curl -s -o /dev/null -w '%{http_code}\\n' -X POST $URL/api/screener/ip-check # 405"
 echo "  curl -s -H 'X-Forwarded-For: 8.8.8.8' $URL/api/screener/ip-check | python3 -c \"import sys,json,base64; p=json.load(sys.stdin)['payload'].split('.')[0]; print(base64.urlsafe_b64decode(p+'='*(-len(p)%4)))\"   # ip must be YOUR address, not 8.8.8.8"

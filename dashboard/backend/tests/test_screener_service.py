@@ -43,7 +43,7 @@ class Surface(unittest.TestCase):
     def test_only_two_routes_exist(self):
         for path in ("/", "/api", "/api/participants", "/api/screener", "/api/screener/other", "/docs", "/openapi.json", "/health"):
             self.assertEqual(self.c.get(path).status_code, 404, path)
-        self.assertEqual(self.c.get("/healthz").status_code, 200)
+        self.assertEqual(self.c.get("/api/screener/healthz").status_code, 200)
 
     def test_only_get_and_options(self):
         for m in ("post", "put", "delete", "patch"):

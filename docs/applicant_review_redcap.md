@@ -203,7 +203,7 @@ and the resulting design:
 3. **Real client address = LAST X-Forwarded-For hop** (Google's front end
    appends it). The first hop is client-supplied. Rate limiting keys on the same
    address, so spoofing the first hop neither escapes the bucket nor forges the IP.
-4. **Surface:** exactly two routes (`/healthz`, `/api/screener/ip-check`),
+4. **Surface:** exactly two routes (`/api/screener/healthz`, `/api/screener/ip-check`; Google Frontend swallows a bare `/healthz` on run.app),
    GET/OPTIONS only (405 otherwise), no docs/openapi, 404 for everything else
    before any handler runs. Inputs truncated to fixed lengths, never reflected,
    never logged by the app (Cloud Run request logs still record the query
