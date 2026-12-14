@@ -7256,14 +7256,21 @@ def _backfill_clinical_after_qualify(record_id, event_name, participant_id):
             logger.error(f"[Backfill] safety plan {participant_id}/{record_id}: {e}")
         for instrument in CSSRS_INSTRUMENTS:
             try:
+                # Each form lives on its own event: asking for the screener on
+                # the interview event returned an empty row that was written
+                # over `latest_screen` (2026-12-11, participant with item 1
+                # endorsed showed a blank screener). Weekly is repeating and
+                # syncs via its own real-time DET; it is skipped here.
+                if instrument == CSSRS_WEEKLY_INSTRUMENT:
+                    continue
                 sync_cssrs_from_redcap(
                     record_id=record_id, instrument=instrument,
-                    event_name=event_name or config.REDCAP_TRIGGER_EVENT,
+                    event_name=CSSRS_HOME_EVENT.get(instrument) or event_name or config.REDCAP_TRIGGER_EVENT,
                     participant_id=participant_id, db=db, config=config, logger=logger,
                     fire_alert=False)
+            except CssrsNoData as e:
+                logger.info(f"[Backfill] C-SSRS {instrument} {participant_id}: nothing to backfill ({e})")
             except Exception as e:
-                # Wrong event (e.g. weekly C-SSRS lives elsewhere) just means
-                # nothing to backfill here — it syncs via its own real-time DET.
                 logger.info(f"[Backfill] C-SSRS {instrument} {participant_id}: {e}")
         logger.info(f"[Backfill] Clinical backfill done for {participant_id} (record {record_id})")
 
@@ -8039,7 +8046,7 @@ def sync_all_safety_plans(
 
 from redcap_resolution import resolve_participant_for_record, mapping_reusable_at_qualify  # noqa: E402
 from cssrs_sync import (
-    sync_cssrs_from_redcap, CSSRS_INSTRUMENTS,
+    sync_cssrs_from_redcap, CSSRS_INSTRUMENTS, CSSRS_HOME_EVENT, CssrsNoData,
     CSSRS_SCREEN_INSTRUMENT, CSSRS_WEEKLY_INSTRUMENT, CSSRS_PEDIATRIC_INSTRUMENT,
 )
 from risk_assessment import (

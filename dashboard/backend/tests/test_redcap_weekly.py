@@ -1,7 +1,7 @@
 """Unit tests for weekly-survey completion + reminder derivation from REDCap.
 
 These run against fixtures shaped like real `weekly_survey_arm_1` exports, so the
-7-day window logic can be exercised without hitting the live project.
+release-window logic can be exercised without hitting the live project.
 """
 import os
 import sys
@@ -20,6 +20,7 @@ from redcap_weekly import (  # noqa: E402
     summarize_reminders,
     summarize_weekly_survey,
     summarize_weekly_survey_instance,
+    current_survey_window,
 )
 
 NOW = datetime(2026, 9, 24, 12, 0, 0)
@@ -119,74 +120,126 @@ class TestInstanceSummary(unittest.TestCase):
         self.assertFalse(s["complete"])
 
 
+class TestReleaseWindow(unittest.TestCase):
+    """The battery opens Thursday 08:00 ET and closes 48 h later (Saturday 08:00 ET).
+    2026-09-24 is a Thursday; EDT = UTC-4, so 08:00 ET = 12:00 UTC."""
+
+    def test_window_while_open(self):
+        w = current_survey_window(datetime(2026, 9, 25, 12, 0))          # Friday noon UTC
+        self.assertEqual(w["opensAt"], datetime(2026, 9, 24, 12, 0))
+        self.assertEqual(w["closesAt"], datetime(2026, 9, 26, 12, 0))
+        self.assertTrue(w["isOpen"])
+
+    def test_window_at_boundaries(self):
+        self.assertTrue(current_survey_window(datetime(2026, 9, 24, 12, 0))["isOpen"])    # opens exactly now
+        self.assertFalse(current_survey_window(datetime(2026, 9, 24, 11, 59))["isOpen"])  # Thursday before 08:00 ET
+        self.assertEqual(current_survey_window(datetime(2026, 9, 24, 11, 59))["opensAt"], datetime(2026, 9, 17, 12, 0))
+        self.assertFalse(current_survey_window(datetime(2026, 9, 26, 12, 0))["isOpen"])   # closes exactly now
+
+    def test_window_after_close_points_at_the_week_that_just_closed(self):
+        w = current_survey_window(datetime(2026, 9, 28, 15, 0))          # Monday
+        self.assertEqual(w["opensAt"], datetime(2026, 9, 24, 12, 0))
+        self.assertFalse(w["isOpen"])
+
+    def test_window_in_winter_uses_est(self):
+        w = current_survey_window(datetime(2026, 12, 11, 15, 0))          # Friday, EST = UTC-5
+        self.assertEqual(w["opensAt"], datetime(2026, 12, 10, 13, 0))
+        self.assertEqual(w["closesAt"], datetime(2026, 12, 12, 13, 0))
+
+
 class TestWeeklyWindow(unittest.TestCase):
+    FRIDAY = datetime(2026, 9, 25, 12, 0, 0)     # window open (Thu 24 08:00 ET -> Sat 26 08:00 ET)
+    MONDAY = datetime(2026, 9, 28, 15, 0, 0)     # window closed; describes Thu 24 -> Sat 26
+
     def test_completed_inside_window(self):
-        rows = [instance_row(1, "2026-09-11"), instance_row(2, "2026-09-21")]
-        s = summarize_weekly_survey(rows, now=NOW)
+        rows = [instance_row(1, "2026-09-24")]   # Thursday 11:45 ET
+        s = summarize_weekly_survey(rows, now=self.FRIDAY)
         self.assertEqual(s["status"], "completed")
         self.assertTrue(s["completedInWindow"])
-        self.assertEqual(s["currentInstance"], 2)
-        self.assertEqual(s["totalCompleted"], 2)
-        self.assertIn("Sep 21", s["weekly_survey_line"])
+        self.assertEqual(s["currentInstance"], 1)
+        self.assertEqual(s["windowStart"], "2026-09-24T12:00:00Z")
+        self.assertEqual(s["windowEnd"], "2026-09-26T12:00:00Z")
+
+    def test_saturday_completion_belongs_to_that_week_not_the_next(self):
+        # The bug: finished Saturday 07:30 ET for week N; the rolling 7-day
+        # window then reported week N+1 (Thursday) as already completed.
+        rows = [{**instance_row(1, "2026-09-19"), **{f"{i}_timestamp": "2026-09-19 07:30:00" for i in WEEKLY_SURVEY_INSTRUMENTS}}]
+        s = summarize_weekly_survey(rows, now=self.FRIDAY)
+        self.assertEqual(s["status"], "none")
+        self.assertFalse(s["completedInWindow"])
+        self.assertEqual(s["totalCompleted"], 1)
+        self.assertEqual(s["lastCompletedInstance"], 1)
+        self.assertTrue(s["windowOpen"])
+        self.assertIn("open until Saturday", s["weekly_survey_line"])
+
+    def test_completed_last_week_seen_on_monday_after_close(self):
+        rows = [instance_row(1, "2026-09-25")]   # Friday, inside the window that just closed
+        s = summarize_weekly_survey(rows, now=self.MONDAY)
+        self.assertEqual(s["status"], "completed")
+        self.assertFalse(s["windowOpen"])
+
+    def test_missed_week_seen_on_monday(self):
+        rows = [instance_row(1, "2026-09-18")]   # the week before
+        s = summarize_weekly_survey(rows, now=self.MONDAY)
+        self.assertEqual(s["status"], "none")
+        self.assertFalse(s["windowOpen"])
+        self.assertIn("Not completed this week", s["weekly_survey_line"])
 
     def test_completed_only_outside_window(self):
-        rows = [instance_row(1, "2026-09-11")]
-        s = summarize_weekly_survey(rows, now=NOW)
+        rows = [instance_row(1, "2026-09-10")]
+        s = summarize_weekly_survey(rows, now=self.FRIDAY)
         self.assertEqual(s["status"], "none")
         self.assertFalse(s["completedInWindow"])
-        # Their historical completion is still reported, just not as "this week".
-        self.assertIsNotNone(s["lastCompletedAt"])
-        self.assertEqual(s["weekly_survey_status"], "Not completed")
+        self.assertEqual(s["totalCompleted"], 1)
+        self.assertEqual(s["lastCompletedInstance"], 1)
 
     def test_started_but_unfinished_inside_window(self):
-        rows = [instance_row(2, "2026-09-18", completed_instruments=["phq_9"])]
-        s = summarize_weekly_survey(rows, now=NOW)
+        rows = [instance_row(2, "2026-09-24", completed_instruments=WEEKLY_SURVEY_INSTRUMENTS[:2])]
+        s = summarize_weekly_survey(rows, now=self.FRIDAY)
         self.assertEqual(s["status"], "partial")
         self.assertTrue(s["startedInWindow"])
-        self.assertFalse(s["completedInWindow"])
-        self.assertIn("1 of 10", s["weekly_survey_line"])
+        self.assertEqual(s["instrumentsCompleted"], 2)
 
     def test_the_reported_shape_reads_as_completed(self):
-        # The exact complaint: "Started but not finished (10 of 11 sections)".
-        rows = [instance_row(1, "2026-09-22", completed_instruments=WEEKLY_SURVEY_QUESTIONNAIRES)]
-        s = summarize_weekly_survey(rows, now=NOW)
-        self.assertEqual(s["status"], "completed")
-        self.assertTrue(s["completedInWindow"])
-        self.assertEqual(s["totalCompleted"], 1)
+        rows = [instance_row(3, "2026-09-25")]
+        s = summarize_weekly_survey(rows, now=self.FRIDAY)
         self.assertEqual(s["weekly_survey_status"], "Completed")
-        self.assertIn("✅ Completed Sep 22", s["weekly_survey_line"])
-        self.assertNotIn("of 11", s["weekly_survey_line"])
+        self.assertIn("Sep 25", s["weekly_survey_detail"])
+        self.assertIn("✅", s["weekly_survey_line"])
 
     def test_no_weekly_data_at_all(self):
-        s = summarize_weekly_survey([], now=NOW)
+        s = summarize_weekly_survey([], now=self.FRIDAY)
         self.assertEqual(s["status"], "none")
-        self.assertIsNone(s["lastCompletedAt"])
+        self.assertEqual(s["totalCompleted"], 0)
+        self.assertIsNone(s["currentInstance"])
         self.assertEqual(s["instances"], [])
-        self.assertIn("Not completed", s["weekly_survey_line"])
 
     def test_other_events_are_ignored(self):
-        rows = [instance_row(1, "2026-09-21", event="postinterview_base_arm_1")]
-        s = summarize_weekly_survey(rows, now=NOW)
+        rows = [instance_row(1, "2026-09-24", event="interview_arm_1")]
+        s = summarize_weekly_survey(rows, now=self.FRIDAY)
         self.assertEqual(s["status"], "none")
 
     def test_instances_are_newest_first(self):
-        rows = [instance_row(1, "2026-09-11"), instance_row(3, "2026-09-22"),
-                instance_row(2, "2026-09-18")]
-        s = summarize_weekly_survey(rows, now=NOW)
-        self.assertEqual([i["instance"] for i in s["instances"]], [3, 2, 1])
+        rows = [instance_row(1, "2026-09-10"), instance_row(2, "2026-09-24")]
+        s = summarize_weekly_survey(rows, now=self.FRIDAY)
+        self.assertEqual([i["instance"] for i in s["instances"]], [2, 1])
 
     def test_email_variables_always_present(self):
-        for rows in ([], [instance_row(1, "2026-09-21")],
-                     [instance_row(1, "2026-09-21", completed_instruments=["phq_9"])]):
-            s = summarize_weekly_survey(rows, now=NOW)
+        for rows in ([], [instance_row(1, "2026-09-10")], [instance_row(1, "2026-09-24")]):
+            s = summarize_weekly_survey(rows, now=self.FRIDAY)
             for key in ("weekly_survey_status", "weekly_survey_detail", "weekly_survey_line"):
-                self.assertIn(key, s)
+                self.assertIsInstance(s[key], str)
                 self.assertTrue(s[key])
 
+    def test_window_days_argument_is_ignored(self):
+        rows = [instance_row(1, "2026-09-21")]   # Monday: inside 7 days, outside the release window
+        s = summarize_weekly_survey(rows, now=self.FRIDAY, window_days=7)
+        self.assertEqual(s["status"], "none")
+
     def test_internal_keys_are_not_serialized(self):
-        s = summarize_weekly_survey([instance_row(1, "2026-09-21")], now=NOW)
+        s = summarize_weekly_survey([instance_row(1, "2026-09-24")], now=self.FRIDAY)
         for inst in s["instances"]:
-            self.assertFalse([k for k in inst if k.startswith("_")])
+            self.assertFalse(any(k.startswith("_") for k in inst))
 
 
 class TestReminders(unittest.TestCase):

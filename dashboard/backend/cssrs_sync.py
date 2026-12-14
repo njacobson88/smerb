@@ -150,12 +150,29 @@ def fetch_redcap_cssrs(record_id, instrument, event_name, config):
     if not records:
         raise Exception(f"No record found for record_id={record_id}")
 
-    # Prefer the record row that actually has C-SSRS data populated.
+    # Only a row that actually has C-SSRS items answered counts. Returning an
+    # empty row used to write a blank assessment over `latest_screen` when the
+    # post-qualify backfill asked for the screener on the interview event
+    # (found 2026-12-11 on a participant whose screener item 1 was endorsed).
     for r in records:
         if any(str(r.get(f, "")).strip() for f in
                (_form_for(instrument)["ideation"] + _form_for(instrument)["behavior"])):
             return r
-    return records[0]
+    raise CssrsNoData(f"{instrument} has no answered items for record {record_id} on event {event_name or config.REDCAP_TRIGGER_EVENT}")
+
+
+class CssrsNoData(Exception):
+    """The requested C-SSRS form exists but no item is answered (or the form is
+    not on that event). Callers skip the sync instead of writing a blank."""
+
+
+# Which longitudinal event each C-SSRS form lives on. The screener is on the
+# consent/screener event, NOT the interview event the qualify DET names.
+CSSRS_HOME_EVENT = {
+    CSSRS_SCREEN_INSTRUMENT: "consent__screener_arm_1",
+    CSSRS_PEDIATRIC_INSTRUMENT: "interview_arm_1",
+    CSSRS_WEEKLY_INSTRUMENT: "weekly_survey_arm_1",
+}
 
 
 def _transform_cssrs(redcap_data, instrument):

@@ -22,6 +22,7 @@ without touching the live project.
 
 import html
 import logging
+import os
 import re
 import time
 from datetime import datetime, timedelta
@@ -63,6 +64,17 @@ REDCAP_STATUS_COMPLETE = "2"
 # REDCap stamps survey timestamps in the server's local time, not UTC.
 REDCAP_TIMEZONE = "America/New_York"
 
+# The weekly battery is RELEASED by a REDCap alert on Thursday 08:00 (REDCap
+# server time) and EXPIRES 48 hours later, Saturday 08:00. "Completed this
+# week" therefore means completed inside that open window, not "in the last
+# 7 days": with a rolling week, someone who finished on Saturday morning was
+# told the following Thursday that they had already done this week's survey
+# (staff report 2026-12-11; PI: use the 48 hours it is open). Override via env
+# if the coordinator shifts the schedule.
+WEEKLY_SURVEY_OPEN_WEEKDAY = int(os.getenv("WEEKLY_SURVEY_OPEN_WEEKDAY", "3"))   # Monday=0 … Thursday=3
+WEEKLY_SURVEY_OPEN_HOUR = int(os.getenv("WEEKLY_SURVEY_OPEN_HOUR", "8"))         # REDCap-local hour
+WEEKLY_SURVEY_OPEN_HOURS = int(os.getenv("WEEKLY_SURVEY_OPEN_HOURS", "48"))      # how long it stays open
+
 _REDCAP_TS_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M")
 
 
@@ -77,6 +89,38 @@ def _utc_offset(naive_local: datetime) -> timedelta:
         # No tzdata available: fall back to Eastern Standard Time. Worst case
         # this is an hour off, which never changes a 7-day window verdict.
         return timedelta(hours=5)
+
+
+def _redcap_local_now(now_utc: datetime) -> datetime:
+    """Naive REDCap-local wall clock for a naive UTC instant."""
+    try:
+        from zoneinfo import ZoneInfo
+        from datetime import timezone
+
+        return now_utc.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(REDCAP_TIMEZONE)).replace(tzinfo=None)
+    except Exception:
+        return now_utc - timedelta(hours=5)
+
+
+def current_survey_window(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """The most recent release window of the weekly battery, as naive UTC.
+
+    Returns {"opensAt", "closesAt", "isOpen"}: the latest Thursday 08:00
+    REDCap-local at or before `now`, and 48 hours after it. Between Saturday
+    08:00 and the next Thursday 08:00 the window is the one that just closed,
+    which is what a weekend/Monday summary should describe.
+    """
+    now = now or datetime.utcnow()
+    local_now = _redcap_local_now(now)
+    days_back = (local_now.weekday() - WEEKLY_SURVEY_OPEN_WEEKDAY) % 7
+    open_local = (local_now - timedelta(days=days_back)).replace(
+        hour=WEEKLY_SURVEY_OPEN_HOUR, minute=0, second=0, microsecond=0)
+    if open_local > local_now:  # same weekday, but before the release hour
+        open_local -= timedelta(days=7)
+    close_local = open_local + timedelta(hours=WEEKLY_SURVEY_OPEN_HOURS)
+    opens_at = open_local + _utc_offset(open_local)
+    closes_at = close_local + _utc_offset(close_local)
+    return {"opensAt": opens_at, "closesAt": closes_at, "isOpen": opens_at <= now < closes_at}
 
 
 def parse_redcap_timestamp(value: Any) -> Optional[datetime]:
@@ -175,15 +219,20 @@ def summarize_weekly_survey_instance(row: Dict[str, Any]) -> Dict[str, Any]:
 def summarize_weekly_survey(
     rows: List[Dict[str, Any]],
     now: Optional[datetime] = None,
-    window_days: int = 7,
+    window_days: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Summarize weekly-survey completion, focused on the past `window_days`.
+    """Summarize weekly-survey completion for the CURRENT release window
+    (see current_survey_window): Thursday 08:00 to Saturday 08:00 REDCap time.
 
     `rows` are REDCap flat records for ONE participant, exported with
     `exportSurveyFields=true`. Rows for other events are ignored.
+    `window_days` is accepted for backward compatibility and ignored: the
+    rolling 7-day window is what mislabelled last Saturday's completion as
+    this week's.
     """
     now = now or datetime.utcnow()
-    window_start = now - timedelta(days=window_days)
+    window = current_survey_window(now)
+    window_start, window_end = window["opensAt"], window["closesAt"]
 
     instances = []
     for row in rows or []:
@@ -201,7 +250,7 @@ def summarize_weekly_survey(
 
     in_window = [
         s for s in instances
-        if (s["_last_activity"] or datetime.min) >= window_start
+        if window_start <= (s["_last_activity"] or datetime.min) <= window_end
     ]
     completed_in_window = [s for s in in_window if s["complete"]]
     all_completed = [s for s in instances if s["complete"]]
@@ -222,8 +271,9 @@ def summarize_weekly_survey(
         "status": status,
         "completedInWindow": bool(completed_in_window),
         "startedInWindow": bool(in_window),
-        "windowDays": window_days,
         "windowStart": _iso(window_start),
+        "windowEnd": _iso(window_end),
+        "windowOpen": window["isOpen"],
         "lastCompletedAt": last_completed["completedAt"] if last_completed else None,
         "lastCompletedInstance": last_completed["instance"] if last_completed else None,
         "lastActivityAt": focus["lastActivityAt"] if focus else None,
@@ -274,10 +324,14 @@ def weekly_survey_email_variables(
             f"📝 Weekly Survey: ⏳ Started but not finished "
             f"({done} of {total} sections) — it only takes a few minutes to wrap up"
         )
+    elif summary.get("windowOpen"):
+        label = "Not completed (open now)"
+        detail = "not completed yet — open until Saturday 8am ET"
+        line = "📝 Weekly Survey: ⬜ Not completed yet — it's open until Saturday 8am ET and only takes a few minutes"
     else:
         label = "Not completed"
-        detail = "not completed in the past week"
-        line = "📝 Weekly Survey: ⬜ Not completed this week — we'd love to have it when you get a chance"
+        detail = "not completed this week"
+        line = "📝 Weekly Survey: ⬜ Not completed this week — we'd love to have the next one when it opens Thursday"
 
     return {
         "weekly_survey_status": label,
