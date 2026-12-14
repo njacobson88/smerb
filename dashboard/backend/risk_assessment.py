@@ -48,12 +48,20 @@ EMA_THRESHOLD = 30
 # ---------------------------------------------------------------------------
 
 def determine_risk_level(ema_score: int, cssrs_severity: int, imminent: bool) -> str:
-    """Overall risk level from EMA and C-SSRS data."""
+    """Overall risk level from EMA and C-SSRS data.
+
+    The C-SSRS bands mirror the REDCap calc field on every C-SSRS form
+    (PI decision 2026-12-14, so the dashboard and REDCap agree):
+      items 1-2 endorsed       -> REDCap 1 "Low"      -> severity 1-2 -> LOW
+      item 3 endorsed          -> REDCap 2 "Moderate" -> severity 3   -> MODERATE
+      item 4/5 or any behavior -> REDCap 3 "High"     -> severity 4-6 -> HIGH
+    EMA keeps its own bands (>=30 MODERATE, >=70 HIGH).
+    """
     if imminent:
         return "IMMINENT"
     if cssrs_severity >= 4 or ema_score >= 70:
         return "HIGH"
-    if cssrs_severity >= 2 or ema_score >= 30:
+    if cssrs_severity >= 3 or ema_score >= 30:
         return "MODERATE"
     return "LOW"
 
