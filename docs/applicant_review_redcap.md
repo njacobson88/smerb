@@ -183,6 +183,18 @@ page has no payload, which the module treats as unknown, not as a flag; so
 every ad and QR code must point at the landing page. The payload is signed,
 so editing the URL by hand invalidates it rather than forging it.
 
+**Deployment status (2026-12-14):** the screener-check service is LIVE as Cloud Run
+service `socialscope-screener-check` at
+`https://socialscope-screener-check-436153481478.us-central1.run.app`
+(`/api/screener/ip-check`, `/api/screener/healthz`). All post-deploy checks in
+`scripts/deploy_screener_service.sh` passed. CORS currently allows only the
+dashboard origin as a placeholder; add the landing-page origin with
+`gcloud run services update socialscope-screener-check --region us-central1
+--update-env-vars APPLICANT_REVIEW_CORS_ORIGINS=<origin1>,<origin2>`. The dashboard
+API does not yet mount `APPLICANT_REVIEW_IP_SECRET`; that is step 2 of the
+integration order (needed only when the DET review is enabled).
+
+
 ## 3d. Security review of the public endpoint (2026-12-11)
 
 The PI asked for extra care before opening anything to the internet. Findings
