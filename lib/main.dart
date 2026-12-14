@@ -460,9 +460,12 @@ class _AppInitializerState extends State<AppInitializer> with WidgetsBindingObse
       return EnrollmentScreen(onEnrolled: _onEnrolled);
     }
 
-    // Participation ended: block the study UI. Crisis resources stay reachable.
+    // Participation ended OR not started yet: block the study UI (no browsing,
+    // no capture; the status refresh above already cancelled the reminders).
+    // Crisis resources stay reachable.
     if (_status != null && _status!.resolved && !_status!.isActive) {
-      return StudyInactiveScreen(reason: _status!.reason);
+      return StudyInactiveScreen(
+          reason: _status!.reason, startsOn: _status!.startsOn);
     }
 
     // Show main app

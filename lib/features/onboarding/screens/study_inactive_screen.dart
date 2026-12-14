@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// Shown instead of the app when a participant is no longer actively enrolled.
@@ -7,10 +8,15 @@ import 'package:url_launcher/url_launcher.dart';
 /// crisis resources. This is a suicide-prevention study; a participant who was
 /// just deactivated may still be at risk, and an app that hard-locks them away
 /// from 988 would be unsafe. Only study participation stops here.
+///
+/// With [startsOn] set it is the "not started yet" variant: participation is
+/// scheduled for a future date, so the same blocking applies (no capture, no
+/// reminders) but the wording tells the participant when to come back.
 class StudyInactiveScreen extends StatelessWidget {
   final String? reason;
+  final DateTime? startsOn;
 
-  const StudyInactiveScreen({super.key, this.reason});
+  const StudyInactiveScreen({super.key, this.reason, this.startsOn});
 
   Future<void> _launch(String url) async {
     final uri = Uri.parse(url);
@@ -21,6 +27,19 @@ class StudyInactiveScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheduled = startsOn != null;
+    final title = scheduled
+        ? 'Your participation starts soon'
+        : 'Your participation has ended';
+    final body = scheduled
+        ? 'Your study start date is ${DateFormat.yMMMMd().format(startsOn!)}. '
+            'Please open the app that day: your daily check-in reminders begin '
+            'then, and the app does not collect anything before your start date.'
+        : (reason?.trim().isNotEmpty == true
+            ? reason!
+            : 'Thank you for taking part in the Social Media Wellness study. '
+                'You do not need to complete any more check-ins, and the '
+                'app is no longer collecting data.');
     return Scaffold(
       backgroundColor: Colors.white,
       body: SafeArea(
@@ -30,10 +49,10 @@ class StudyInactiveScreen extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const SizedBox(height: 48),
-              const Icon(Icons.check_circle_outline,
-                  size: 72, color: Color(0xFF4A6CF7)),
+              Icon(scheduled ? Icons.event_available : Icons.check_circle_outline,
+                  size: 72, color: const Color(0xFF4A6CF7)),
               const SizedBox(height: 24),
-              Text('Your participation has ended',
+              Text(title,
                   style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                         fontWeight: FontWeight.bold,
                         color: const Color(0xFF1A1A2E),
@@ -41,11 +60,7 @@ class StudyInactiveScreen extends StatelessWidget {
                   textAlign: TextAlign.center),
               const SizedBox(height: 12),
               Text(
-                reason?.trim().isNotEmpty == true
-                    ? reason!
-                    : 'Thank you for taking part in the Social Media Wellness study. '
-                        'You do not need to complete any more check-ins, and the '
-                        'app is no longer collecting data.',
+                body,
                 style: Theme.of(context).textTheme.bodyMedium
                     ?.copyWith(color: Colors.grey[700]),
                 textAlign: TextAlign.center,

@@ -13,11 +13,21 @@ class ParticipantStatus {
   final String? reason;
   final bool resolved; // false when we could not read status (fail OPEN)
 
+  /// Set when participation is SCHEDULED to begin on a future date. The
+  /// participant is not active yet: no browsing/capture and no check-in
+  /// reminders until that day. Coordinators set the start weeks ahead at the
+  /// qualify interview (REDCap participation_start_date -> studyStartDate),
+  /// and participants often install the app during that same meeting.
+  final DateTime? startsOn;
+
   const ParticipantStatus({
     required this.isActive,
     this.reason,
     this.resolved = true,
+    this.startsOn,
   });
+
+  bool get isScheduled => !isActive && startsOn != null;
 
   static const ParticipantStatus unknownActive =
       ParticipantStatus(isActive: true, resolved: false);
@@ -57,7 +67,14 @@ class ParticipantStatusService {
     }
 
     if (!readAny) return ParticipantStatus.unknownActive;
+    return evaluate(merged, DateTime.now());
+  }
 
+  /// Pure status rule (no I/O) so it can be unit-tested.
+  ///
+  /// Precedence: explicit researcher decision > scheduled future start >
+  /// 90-day window > active.
+  static ParticipantStatus evaluate(Map<String, dynamic> merged, DateTime now) {
     // An explicit researcher decision always wins.
     final manual = merged['manualActiveStatus'];
     if (manual is bool) {
@@ -67,13 +84,25 @@ class ParticipantStatusService {
       );
     }
 
-    // Otherwise fall back to the 90-day window.
     final start = _asDate(merged['studyStartDate']) ??
         _asDate(merged['enrolledAt']) ??
         _asDate(merged['createdAt']) ??
         _asDate(merged['created_at']);
     if (start != null) {
-      final elapsed = DateTime.now().difference(start).inDays;
+      // Compare calendar DAYS in the device's local time: a start date of
+      // 2027-01-25 means the participant is active from local midnight that
+      // day, whatever the hour the coordinator saved it.
+      final today = DateTime(now.year, now.month, now.day);
+      final startDay = DateTime(start.year, start.month, start.day);
+      if (startDay.isAfter(today)) {
+        return ParticipantStatus(
+          isActive: false,
+          reason: 'Your participation has not started yet.',
+          startsOn: startDay,
+        );
+      }
+      // Otherwise fall back to the 90-day window.
+      final elapsed = today.difference(startDay).inDays;
       if (elapsed > studyDurationDays) {
         return const ParticipantStatus(
             isActive: false, reason: 'Study period complete');
