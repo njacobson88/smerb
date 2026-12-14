@@ -672,7 +672,12 @@ def build_risk_pdf(participant_id, db, config, logger, generated_by="auto_alert"
     alerts = _fetch_alert_history(p_ref, limit=10)
 
     cssrs_severity = max(screen_sev, ped_sev)
-    imminent = ema_imminent or screen_sev >= 4 or ped_sev >= 4
+    # IMMINENT = EMA confirmed danger or a C-SSRS crisis trigger (intent, plan,
+    # or RECENT behavior), the same rule as the live /risk-assessment endpoint.
+    # Severity 6 from LIFETIME behavior alone used to count as imminent here.
+    imminent = ema_imminent or bool(
+        (cssrs_screen and cssrs_screen.get("crisisTriggered")) or
+        (cssrs_pediatric and cssrs_pediatric.get("crisisTriggered")))
     risk_level = determine_risk_level(ema_score, cssrs_severity, imminent)
 
     assessment = {
@@ -707,10 +712,12 @@ def auto_send_risk_pdf_if_needed(participant_id, db, config, logger, force=False
         p_ref = db.collection(config.col("participants")).document(participant_id)
 
         latest_ema, ema_score, ema_imminent = _fetch_latest_ema(p_ref)
-        _, screen_sev = _fetch_latest_cssrs(p_ref, "latest_screen")
-        _, ped_sev = _fetch_latest_cssrs(p_ref, "latest_pediatric")
+        cssrs_screen, screen_sev = _fetch_latest_cssrs(p_ref, "latest_screen")
+        cssrs_pediatric, ped_sev = _fetch_latest_cssrs(p_ref, "latest_pediatric")
         cssrs_severity = max(screen_sev, ped_sev)
-        imminent = ema_imminent or screen_sev >= 4 or ped_sev >= 4
+        imminent = ema_imminent or bool(
+            (cssrs_screen and cssrs_screen.get("crisisTriggered")) or
+            (cssrs_pediatric and cssrs_pediatric.get("crisisTriggered")))
         risk_level = determine_risk_level(ema_score, cssrs_severity, imminent)
 
         if not force and risk_level not in ("HIGH", "IMMINENT"):
