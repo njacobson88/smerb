@@ -3319,16 +3319,22 @@ def read_content_events_from_gcs(participant_id, start_dt=None, end_dt=None):
         logger.warning(f"content_events: list_blobs failed for {prefix}: {e}")
         return events
 
-    for blob in blobs:
-        if not blob.name.endswith(".jsonl.gz"):
-            continue
-        try:
-            # raw_download=True bypasses GCS decompressive transcoding so we
-            # always get the stored gzip bytes regardless of object metadata.
-            raw = blob.download_as_bytes(raw_download=True)
-        except Exception as e:
-            logger.warning(f"content_events: failed to read {blob.name}: {e}")
-            continue
+    blobs = [b for b in blobs if b.name.endswith(".jsonl.gz")]
+
+    def _fetch(blob):
+        # raw_download=True bypasses GCS decompressive transcoding so we
+        # always get the stored gzip bytes regardless of object metadata.
+        return blob.download_as_bytes(raw_download=True)
+
+    def _on_error(blob, exc):
+        logger.warning(f"content_events: failed to read {blob.name}: {exc}")
+
+    # Parallel: these objects are tiny (~3 KB) but there are thousands per
+    # participant (674099622: 5,198), and one-at-a-time at ~100 ms each took
+    # the level-2 export past Cloud Run's 300 s request limit (2026-12-16).
+    # 16 workers bring the same read to well under a minute. Order preserved.
+    for blob, raw in content_events_mod.fetch_all_ordered(blobs, _fetch, on_error=_on_error,
+                                                           max_workers=16):
         for ev in content_events_mod.parse_jsonl_gz(raw):
             if content_events_mod.event_in_window(ev, start_dt, end_dt):
                 events.append(ev)
@@ -4084,6 +4090,46 @@ class AsyncExportRequest(BaseModel):
     notify_email: Optional[str] = None
 
 
+def start_export_job(user: dict, participant_id: str, export_level: int,
+                     start_date: Optional[str], end_date: Optional[str],
+                     include_participant_metadata: bool,
+                     notify_email: Optional[str] = None) -> str:
+    """Create the export job document and start run_background_export on a
+    daemon thread. Shared by /api/export/async and, for level >= 2, by the
+    synchronous /api/export (see export_participant_data)."""
+    job_id = uuid.uuid4().hex
+    job_ref = db.collection(EXPORT_JOBS_COLLECTION).document(job_id)
+    user_email = notify_email or user.get("email")
+
+    job_ref.set({
+        "jobId": job_id,
+        "participantId": participant_id,
+        "exportLevel": export_level,
+        "includeParticipantMetadata": include_participant_metadata,
+        "startDate": start_date,
+        "endDate": end_date,
+        "status": "pending",
+        "createdAt": datetime.utcnow(),
+        "createdBy": user.get("email"),
+        "notifyEmail": user_email,
+    })
+
+    thread = threading.Thread(
+        target=run_background_export,
+        args=(job_id, participant_id, export_level, start_date, end_date,
+              user_email, include_participant_metadata),
+        daemon=True
+    )
+    thread.start()
+    return job_id
+
+
+# How long the synchronous /api/export waits for a level >= 2 job before
+# telling the (stale) client to look in "My Exports". Under Cloud Run's 300 s
+# request limit with margin for the response to travel.
+EXPORT_SYNC_WAIT_SECONDS = int(os.getenv("EXPORT_SYNC_WAIT_SECONDS", "240"))
+
+
 @app.post("/api/export/async")
 @limiter.limit("10/minute")
 def start_async_export(
@@ -4105,33 +4151,9 @@ def start_async_export(
             if not events_check:
                 raise HTTPException(status_code=404, detail="Participant not found")
 
-        # Create job document
-        job_id = uuid.uuid4().hex
-        job_ref = db.collection(EXPORT_JOBS_COLLECTION).document(job_id)
-
-        user_email = body.notify_email or user.get("email")
-
-        job_ref.set({
-            "jobId": job_id,
-            "participantId": body.participant_id,
-            "exportLevel": body.export_level,
-            "includeParticipantMetadata": body.include_participant_metadata,
-            "startDate": body.start_date,
-            "endDate": body.end_date,
-            "status": "pending",
-            "createdAt": datetime.utcnow(),
-            "createdBy": user.get("email"),
-            "notifyEmail": user_email,
-        })
-
-        # Start background thread
-        thread = threading.Thread(
-            target=run_background_export,
-            args=(job_id, body.participant_id, body.export_level,
-                  body.start_date, body.end_date, user_email, body.include_participant_metadata),
-            daemon=True
-        )
-        thread.start()
+        job_id = start_export_job(
+            user, body.participant_id, body.export_level, body.start_date, body.end_date,
+            body.include_participant_metadata, notify_email=body.notify_email)
 
         return {
             "jobId": job_id,
@@ -4359,6 +4381,32 @@ def export_participant_data(
             if not events_check and not alerts_check and not ema_check:
                 raise HTTPException(status_code=404, detail="Participant not found")
 
+        # Level 2/3 always run as a background job (zip streamed to Storage,
+        # not bound by Cloud Run's 300 s request limit, which killed the
+        # in-request version for high-volume participants on 2026-12-16).
+        # The current frontend calls /api/export/async for these levels; this
+        # branch serves a dashboard tab loaded before that change: wait a
+        # bounded time and hand back the link if the job finished, otherwise
+        # point the user to "My Exports" instead of letting the request die.
+        if export_level >= 2:
+            job_id = start_export_job(user, participant_id, export_level, start_date, end_date,
+                                      include_participant_metadata)
+            job_ref = db.collection(EXPORT_JOBS_COLLECTION).document(job_id)
+            deadline = time.monotonic() + EXPORT_SYNC_WAIT_SECONDS
+            while time.monotonic() < deadline:
+                time.sleep(3)
+                job = job_ref.get().to_dict() or {}
+                if job.get("status") == "completed" and job.get("downloadUrl"):
+                    return {"download_url": job["downloadUrl"], "filename": job.get("filename"),
+                            "job_id": job_id}
+                if job.get("status") == "failed":
+                    raise HTTPException(status_code=500,
+                                        detail=f"Export failed: {job.get('error', 'unknown error')}")
+            raise HTTPException(
+                status_code=409,
+                detail=("This export is still running in the background. Reload the dashboard "
+                        "and look under \"My Exports\" for its status and download link."))
+
         export_id = uuid.uuid4().hex
         export_path = EXPORT_DIR / f"{export_id}.zip"
 
@@ -4431,72 +4479,8 @@ def export_participant_data(
             except Exception as e:
                 logger.debug(f"Error exporting notification log: {e}")
 
-            # Level 2+: Export events with OCR data
-            if export_level >= 2:
-                events_ref = participant_ref.collection("events")
-                content_start_dt = None
-                content_end_dt = None
-
-                if start_date and end_date:
-                    start_dt = datetime.strptime(start_date, "%Y-%m-%d")
-                    end_dt = datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)
-                    content_start_dt, content_end_dt = start_dt, end_dt
-                    events_query = events_ref.where(
-                        "timestamp", ">=", start_dt
-                    ).where(
-                        "timestamp", "<", end_dt
-                    ).order_by("timestamp")
-                else:
-                    events_query = events_ref.order_by("timestamp")
-
-                events_data = []
-                screenshot_infos = []  # For level 3
-
-                # Paged: one RunQuery over tens of thousands of events hit
-                # Firestore's streaming deadline (939703009, 2026-12-16).
-                for event_doc in iter_pages(events_query):
-                    event = event_doc.to_dict()
-                    for ts_field in ["timestamp", "capturedAt", "createdAt", "syncedAt"]:
-                        ts_val = event.get(ts_field)
-                        if ts_val and hasattr(ts_val, 'timestamp'):
-                            event[ts_field] = datetime.fromtimestamp(ts_val.timestamp()).isoformat()
-
-                    # Collect screenshot info for level 3
-                    if export_level >= 3:
-                        screenshot_url = event.get("screenshotUrl")
-                        if screenshot_url:
-                            screenshot_infos.append({
-                                "event_id": event_doc.id,
-                                "url": screenshot_url,
-                                "storagePath": event.get("screenshotStoragePath"),
-                                "timestamp": event.get("timestamp"),
-                            })
-
-                    events_data.append({"id": event_doc.id, **event})
-
-                # Merge offloaded content events now stored in Cloud Storage.
-                merge_content_events(events_data, participant_id, content_start_dt, content_end_dt)
-
-                if events_data:
-                    zf.writestr("events.json", json.dumps(events_data if include_participant_metadata else strip_participant_metadata(events_data), indent=2, default=str))
-
-                # Level 3: Download screenshots concurrently
-                if export_level >= 3 and screenshot_infos:
-                    logger.info(f"Downloading {len(screenshot_infos)} screenshots concurrently for sync export")
-
-                    # Download all screenshots concurrently
-                    downloaded = download_screenshots_concurrent(screenshot_infos, max_workers=15)
-
-                    # Write to zip using ZIP_STORED (images are already compressed)
-                    for event_id, img_data, ext, ts_str in downloaded:
-                        filename = f"screenshots/{ts_str}_{event_id[:8]}{ext}"
-                        zf.writestr(
-                            zipfile.ZipInfo(filename),
-                            img_data,
-                            compress_type=zipfile.ZIP_STORED
-                        )
-
-                    logger.info(f"Downloaded {len(downloaded)}/{len(screenshot_infos)} screenshots for sync export")
+            # Levels 2 and 3 (events, OCR, screenshots) never reach this point:
+            # they were delegated to the background job above.
 
         level_names = {1: "meta", 2: "ocr", 3: "full"}
         _who = participant_id if include_participant_metadata else "deidentified"

@@ -23,7 +23,9 @@ def iter_pages(query, page_size: int = DEFAULT_PAGE_SIZE) -> Iterator:
     """Yield every DocumentSnapshot of `query`, fetched page_size at a time.
 
     The query must not already carry a limit; any order_by it has is kept
-    (the cursor appends the document name as tie-breaker)."""
+    (the cursor appends the document name as tie-breaker). Do NOT combine
+    with a select() projection that omits an order_by field: the cursor is
+    built from the last snapshot and needs that field present."""
     if page_size < 1:
         raise ValueError("page_size must be >= 1")
     last = None

@@ -14,6 +14,7 @@ parsing here.
 """
 import gzip
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 
@@ -88,3 +89,30 @@ def merge_content_events(events_data, content_events):
         events_data.append(ev)
         existing_ids.add(eid)
     return events_data
+
+
+def fetch_all_ordered(items, fetch, on_error=None, max_workers=16):
+    """Call fetch(item) for every item on a thread pool and yield
+    (item, result) pairs in the ORIGINAL order, skipping items whose fetch
+    raised (after reporting them through on_error(item, exc)).
+
+    Why: a participant's offloaded content events live in thousands of ~3 KB
+    objects (674099622: 5,198). Reading them one at a time at ~100 ms each
+    was the single largest cost of a level-2 export (2026-12-16) and pushed
+    it past Cloud Run's 300 s request limit. Order is preserved so the
+    export's events.json is identical to the sequential version."""
+    items = list(items)
+    if not items:
+        return
+    def _one(item):
+        try:
+            return item, fetch(item), None
+        except Exception as exc:  # noqa: BLE001 - reported, never fatal
+            return item, None, exc
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(items)))) as ex:
+        for item, result, exc in ex.map(_one, items):
+            if exc is not None:
+                if on_error is not None:
+                    on_error(item, exc)
+                continue
+            yield item, result
