@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 from ipaddress import ip_address, ip_network
 from network_gate import cors_headers_for, is_cors_preflight
+from firestore_paging import iter_pages
 from collections import defaultdict
 from google.cloud.firestore_v1.base_query import FieldFilter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -3855,14 +3856,23 @@ def run_background_export(job_id: str, participant_id: str, export_level: int,
                     start_dt = datetime.strptime(start_date, "%Y-%m-%d")
                     end_dt = datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)
                     content_start_dt, content_end_dt = start_dt, end_dt
-                    events_query = events_ref.where("timestamp", ">=", start_dt).where("timestamp", "<", end_dt)
+                    # order_by on the filtered field: the paging cursor needs
+                    # an order, and a timestamp filter already excludes docs
+                    # without one (single-field index, no composite needed).
+                    events_query = (events_ref.where("timestamp", ">=", start_dt)
+                                    .where("timestamp", "<", end_dt)
+                                    .order_by("timestamp"))
                 else:
+                    # Unordered on purpose (includes docs without a timestamp);
+                    # the paging cursor orders by document name.
                     events_query = events_ref
 
                 job_ref.update({"phase": "events"})
 
                 def _firestore_events():
-                    for event_doc in events_query.stream():
+                    # Paged: see iter_pages (Firestore streaming deadline on
+                    # the largest participants, 2026-12-16).
+                    for event_doc in iter_pages(events_query):
                         event = event_doc.to_dict()
                         for ts_field in ["timestamp", "capturedAt", "createdAt", "syncedAt"]:
                             ts_val = event.get(ts_field)
@@ -4442,7 +4452,9 @@ def export_participant_data(
                 events_data = []
                 screenshot_infos = []  # For level 3
 
-                for event_doc in events_query.stream():
+                # Paged: one RunQuery over tens of thousands of events hit
+                # Firestore's streaming deadline (939703009, 2026-12-16).
+                for event_doc in iter_pages(events_query):
                     event = event_doc.to_dict()
                     for ts_field in ["timestamp", "capturedAt", "createdAt", "syncedAt"]:
                         ts_val = event.get(ts_field)

@@ -548,8 +548,12 @@ const ExportScreen = () => {
     setAsyncJobId(null);
     setAsyncStatus(null);
 
-    // For Level 3, use async export
-    if (exportLevel === 3) {
+    // Levels 2 and 3 run as background jobs. Level 2 used to run inside the
+    // request, and Cloud Run's 300 s request limit killed it for high-volume
+    // participants (674099622, 693493543, 312387964 on 2026-12-16; others
+    // finished with seconds to spare). The job streams the zip to Storage and
+    // is not bound by the request timeout.
+    if (exportLevel >= 2) {
       try {
         const response = await authFetch(`${API_BASE_URL}/api/export/async`, {
           method: 'POST',
@@ -583,7 +587,7 @@ const ExportScreen = () => {
       return;
     }
 
-    // For Level 1 & 2, use synchronous export
+    // Level 1 (metadata, EMA, alerts, notifications) is small: synchronous
     const controller = new AbortController();
     setAbortController(controller);
 
@@ -749,6 +753,9 @@ const ExportScreen = () => {
                       Est. size: {getLevelInfo(2).size_display} • {getLevelInfo(2).time_display}
                     </div>
                   )}
+                  <div className="mt-2 p-2 bg-blue-50 border border-blue-200 rounded text-xs text-blue-800">
+                    Runs in background. Check "My Exports" below for status and the download link.
+                  </div>
                 </div>
               </div>
             </label>
