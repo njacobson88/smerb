@@ -40,12 +40,28 @@ export const authFetch = async (url, options = {}) => {
   try {
     response = await fetch(url, { ...options, headers });
   } catch (fetchErr) {
-    // Network-level failure (e.g. CORS block from 403 preflight)
+    if (options.signal?.aborted) throw fetchErr;
+    // fetch() throws for ANY response the browser may not read cross-origin,
+    // not only the gate's 403. Cloud Run's own 503 (an export that ran out of
+    // memory, 2026-12-16) or a 504 timeout carry no CORS headers either, and
+    // for weeks those showed staff "Dartmouth Network Required". Probe the
+    // GATED, unauthenticated /health route: from an allowed address it is a
+    // readable 200, so the failure was the server's; from a blocked address
+    // it is a 403 (readable or not), so the gate really did refuse us.
+    const reachable = await fetch(`${API_BASE_URL}/health`, { cache: 'no-store' })
+      .then(r => r.ok)
+      .catch(() => false);
+    if (reachable) {
+      throw new Error('The server could not complete this request (it may have run out of time or memory). Please try again; if it keeps failing, tell the study team which participant and action.');
+    }
+    // Server unreachable from here: a real gate refusal that lost its CORS
+    // headers, or no connection at all. Either way the network screen fits.
     if (onNetworkBlocked) onNetworkBlocked();
     throw fetchErr;
   }
 
-  // Detect IP whitelist block from backend
+  // Detect IP whitelist block from backend (the gate's 403 now carries CORS
+  // headers, so this branch is reachable cross-origin).
   if (response.status === 403) {
     const cloned = response.clone();
     const data = await cloned.json().catch(() => ({}));

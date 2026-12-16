@@ -30,6 +30,7 @@ only public, unauthenticated route in the study's stack besides webhooks):
     is itself a flag.
 """
 import hashlib
+import logging
 import os
 import time
 from typing import Optional
@@ -58,10 +59,18 @@ def caller_address(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
+log = logging.getLogger("screener_service.cors")
+
+
 def _cors(resp: JSONResponse, origin: str) -> JSONResponse:
     if origin and origin.rstrip("/") in ALLOWED_ORIGINS:
         resp.headers["Access-Control-Allow-Origin"] = origin
         resp.headers["Vary"] = "Origin"
+    elif origin:
+        # The landing-page maintainer could not tell us their origin and Cloud
+        # Run's request log carries no Referer from that page (2026-12-16), so
+        # record the refused origin here. It is a site name, never a person.
+        log.warning("origin not allow-listed: %s", origin.strip()[:200])
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp

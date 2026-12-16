@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, date, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 from ipaddress import ip_address, ip_network
+from network_gate import cors_headers_for, is_cors_preflight
 from collections import defaultdict
 from google.cloud.firestore_v1.base_query import FieldFilter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -235,11 +236,23 @@ async def dartmouth_ip_whitelist(request: Request, call_next):
     if request.url.path.startswith("/api/internal/"):
         return await call_next(request)
 
+    # A genuine CORS preflight (OPTIONS + Origin + Access-Control-Request-Method)
+    # goes to CORSMiddleware, which answers it without reaching any route. The
+    # real request that follows is still gated below; this only lets a blocked
+    # browser receive a READABLE 403 instead of a failed preflight.
+    if is_cors_preflight(request.method, request.headers):
+        return await call_next(request)
+
     client_ip = real_client_ip(request)
 
     # Check if IP is allowed
     if not is_ip_allowed(client_ip):
         logger.warning(f"Access denied for IP: {client_ip}")
+        # This middleware is outermost, so CORSMiddleware never sees this
+        # response; add the headers ourselves for allow-listed origins. Without
+        # them the dashboard could not read the 403 and could not tell a gate
+        # refusal from a Cloud Run 503 (2026-12-16, "Dartmouth Network
+        # Required" shown for an out-of-memory export).
         return JSONResponse(
             status_code=403,
             content={
@@ -247,7 +260,8 @@ async def dartmouth_ip_whitelist(request: Request, call_next):
                 "message": "This dashboard is only accessible from the Dartmouth network. "
                           "Please connect to Dartmouth WiFi or VPN.",
                 "client_ip": client_ip
-            }
+            },
+            headers=cors_headers_for(request.headers.get("Origin", ""), config.get_cors_origins()),
         )
 
     return await call_next(request)

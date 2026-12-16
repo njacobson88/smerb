@@ -21,7 +21,7 @@ gcloud run deploy $SERVICE_NAME \
     --region $REGION \
     --platform managed \
     --allow-unauthenticated \
-    --memory 512Mi \
+    --memory 2Gi \
     --cpu 1 \
     --min-instances 1 \
     --max-instances 2 \

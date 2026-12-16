@@ -7,6 +7,7 @@ from ipaddress import ip_address, ip_network
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config  # noqa: E402
+import network_gate  # noqa: E402
 
 
 def allowed(ip):
@@ -51,6 +52,37 @@ class ForwardedFor(unittest.TestCase):
 
     def test_spoofed_first_hop_is_not_allowed(self):
         self.assertFalse(allowed(last_hop(FakeReq("129.170.1.1, 8.8.8.8"))))
+
+
+class GateCors(unittest.TestCase):
+    """The gate's 403 must be readable by the dashboard origin and by nobody
+    else; genuine preflights pass to CORSMiddleware, other OPTIONS stay gated."""
+    ALLOWED = ["https://socialscope-dashboard.web.app", "http://localhost:3000"]
+
+    def test_allowed_origin_gets_headers(self):
+        h = network_gate.cors_headers_for("https://socialscope-dashboard.web.app", self.ALLOWED)
+        self.assertEqual(h["Access-Control-Allow-Origin"], "https://socialscope-dashboard.web.app")
+        self.assertEqual(h["Access-Control-Allow-Credentials"], "true")
+        self.assertEqual(h["Vary"], "Origin")
+
+    def test_foreign_or_missing_origin_gets_nothing(self):
+        self.assertEqual(network_gate.cors_headers_for("https://evil.example", self.ALLOWED), {})
+        self.assertEqual(network_gate.cors_headers_for("", self.ALLOWED), {})
+        self.assertEqual(network_gate.cors_headers_for("https://socialscope-dashboard.web.app", []), {})
+        # no wildcard, no prefix/suffix matching
+        self.assertEqual(network_gate.cors_headers_for("https://socialscope-dashboard.web.app.evil.example", self.ALLOWED), {})
+        self.assertEqual(network_gate.cors_headers_for("https://xsocialscope-dashboard.web.app", self.ALLOWED), {})
+
+    def test_default_config_origins_include_the_dashboard(self):
+        self.assertTrue(network_gate.cors_headers_for("https://socialscope-dashboard.web.app", config.get_cors_origins()))
+
+    def test_preflight_detection(self):
+        pre = {"Origin": "https://socialscope-dashboard.web.app", "Access-Control-Request-Method": "GET"}
+        self.assertTrue(network_gate.is_cors_preflight("OPTIONS", pre))
+        self.assertTrue(network_gate.is_cors_preflight("options", {k.lower(): v for k, v in pre.items()}))
+        self.assertFalse(network_gate.is_cors_preflight("GET", pre))
+        self.assertFalse(network_gate.is_cors_preflight("OPTIONS", {"Origin": "https://x"}))
+        self.assertFalse(network_gate.is_cors_preflight("OPTIONS", {}))
 
 
 if __name__ == "__main__":

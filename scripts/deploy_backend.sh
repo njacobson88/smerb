@@ -51,6 +51,10 @@ fi
 # IMPORTANT: --update-env-vars (NOT --set-env-vars). --set REPLACES the entire
 # env set, which would drop FIREBASE_SERVICE_ACCOUNT_KEY / TWILIO_* / etc. and
 # break the service. --update only adds/overwrites the listed keys.
+# --memory is pinned: level-2/3 exports of large participants need well over
+# 512 MiB (OOM -> 503 without CORS headers -> the dashboard showed "Dartmouth
+# Network Required", 2026-12-16). dashboard/scripts/deploy_backend.sh had reset
+# it to 512Mi on 2026-11-25 (rev 00162).
 gcloud run deploy "$SERVICE_NAME" \
   --source . \
   --region=us-central1 \
@@ -58,6 +62,8 @@ gcloud run deploy "$SERVICE_NAME" \
   --allow-unauthenticated \
   --no-cpu-throttling \
   --min-instances=1 \
+  --memory=2Gi \
+  --timeout=300 \
   --update-env-vars="ENVIRONMENT=$ENVIRONMENT,REDCAP_API_URL=$REDCAP_API_URL,REDCAP_API_TOKEN=$REDCAP_API_TOKEN,REDCAP_PROJECT_ID=$REDCAP_PROJECT_ID"
 
 # NOTE: --no-cpu-throttling + --min-instances=1 are REQUIRED for correctness, not
