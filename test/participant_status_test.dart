@@ -3,10 +3,13 @@
 // 2026-12-14: a participant scheduled to start 2027-01-25 installed the app on
 // 2026-12-11 and immediately received daily check-in reminders (and the app
 // captured), because the rule only ever checked the END of the window.
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smerb_app/features/onboarding/services/participant_status_service.dart';
 
 void main() {
+  cacheTests();
   final now = DateTime(2026, 12, 14, 9, 30); // local
 
   group('scheduled future start', () {
@@ -81,6 +84,47 @@ void main() {
       final s = ParticipantStatusService.evaluate(
           {'manualActiveStatus': true, 'studyStartDate': '2027-01-25'}, now);
       expect(s.isActive, isTrue);
+    });
+  });
+}
+
+// Offline fallback (2026-12-17): the fields the rule reads are cached on the
+// device after a successful read and re-evaluated when both reads fail, so a
+// pre-start participant opening the app offline still gets the holding screen.
+void cacheTests() {
+  group('cacheableFields', () {
+    test('keeps only the rule fields, dates as ISO strings', () {
+      final out = ParticipantStatusService.cacheableFields({
+        'studyStartDate': '2026-12-21',
+        'createdAt': DateTime(2026, 12, 14, 8, 51),
+        'manualActiveStatusReason': 'x',
+        'phone': 'never cached',
+        'name': 'never cached',
+      });
+      expect(out.keys.toSet(), {'studyStartDate', 'createdAt', 'manualActiveStatusReason'});
+      expect(out['studyStartDate'], startsWith('2026-12-21'));
+      expect(out['createdAt'], startsWith('2026-12-14'));
+    });
+
+    test('round trip through JSON evaluates the same as the live read', () {
+      final merged = {'studyStartDate': '2026-12-21', 'createdAt': DateTime(2026, 12, 14)};
+      final cached = jsonDecode(jsonEncode(ParticipantStatusService.cacheableFields(merged)))
+          as Map<String, dynamic>;
+      final live = ParticipantStatusService.evaluate(merged, DateTime(2026, 12, 17, 7, 39));
+      final fromCache = ParticipantStatusService.evaluate(cached, DateTime(2026, 12, 17, 7, 39));
+      expect(fromCache.isActive, live.isActive);
+      expect(fromCache.isScheduled, isTrue);
+      expect(fromCache.startsOn, DateTime(2026, 12, 21));
+      // On the start day the same cache says active (offline on day 1 works).
+      expect(ParticipantStatusService.evaluate(cached, DateTime(2026, 12, 21, 0, 5)).isActive, isTrue);
+    });
+
+    test('manual override survives the cache', () {
+      final cached = jsonDecode(jsonEncode(ParticipantStatusService.cacheableFields(
+          {'manualActiveStatus': false, 'studyStartDate': '2026-01-01'}))) as Map<String, dynamic>;
+      final s = ParticipantStatusService.evaluate(cached, DateTime(2026, 12, 17));
+      expect(s.isActive, isFalse);
+      expect(s.isScheduled, isFalse);
     });
   });
 }

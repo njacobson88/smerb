@@ -28,6 +28,22 @@ class CheckinService with WidgetsBindingObserver {
   /// 9001-9003 — NEVER cancelAll() here, it would silently kill those.
   static const int _reminderIdRangeEnd = 10;
 
+  /// Set by the app shell (main.dart) from the participant-status check:
+  /// true while participation has not started yet or has ended. While set,
+  /// [scheduleNotifications] cancels the reminder range and schedules NOTHING,
+  /// whoever calls it and whenever.
+  ///
+  /// Why (2026-12-17): the shell used to show the study UI before the status
+  /// read came back, so this service's initialize() was already running when
+  /// the shell learned the participant was pre-start and cancelled ids 0-9.
+  /// Whichever finished last won: 535291448 (start 2026-12-21, iOS 1.0.32)
+  /// had its reminders cancelled on one launch and re-created on the next,
+  /// and got check-in prompts three days early. The shell now resolves the
+  /// status before building the study UI; this flag is the second lock so a
+  /// late initialize(), a resume-time self-heal or any future caller can not
+  /// schedule reminders for an inactive participant.
+  static bool remindersSuppressed = false;
+
   // Configuration (from ema_questions.json schedule section)
   int windowsPerDay = 3;
   int windowDurationMinutes = 60;
@@ -440,6 +456,17 @@ class CheckinService with WidgetsBindingObserver {
       await _notifications.cancel(id);
     }
 
+    // Participation not started yet / ended: nothing to schedule. Checked
+    // AFTER the cancel loop so a call that lands here still clears anything
+    // an earlier run left in the OS.
+    if (remindersSuppressed) {
+      print('[CheckIn] Participant inactive — reminders suppressed');
+      _logEmaNotificationEvent('ema_notification_suppressed_inactive', {
+        'expectedCount': _todayWindows.length,
+      });
+      return;
+    }
+
     // Honor the user's toggle (default ON — reminders are core to the study).
     final prefs = await SharedPreferences.getInstance();
     final enabled = prefs.getBool('checkin_notifications_enabled') ?? true;
@@ -473,6 +500,12 @@ class CheckinService with WidgetsBindingObserver {
     );
 
     for (final window in _todayWindows) {
+      // Re-checked per window: the status read can land between awaits.
+      if (remindersSuppressed) {
+        print('[CheckIn] Participant became inactive mid-schedule — stopping');
+        await cancelNotifications();
+        return;
+      }
       await _scheduleWindow(window, details);
     }
     _lastScheduledLocalDate = _localDateKey();

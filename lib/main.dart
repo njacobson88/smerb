@@ -231,15 +231,20 @@ class _AppInitializerState extends State<AppInitializer> with WidgetsBindingObse
 
     if (isEnrolled) {
       await _initializeServices();
+      // Resolve enrolment status BEFORE the first frame of the study UI.
+      // Building BrowserScreen first let CheckinService.initialize() start
+      // scheduling the daily reminders while the status read was still in
+      // flight; when the read said "not started yet" the cancel below raced
+      // the schedule, and the loser decided whether a pre-start participant
+      // got check-in prompts (535291448, 2026-12-17). Fails open: an
+      // unreadable status still shows the app.
+      await _refreshParticipantStatus();
     }
 
     setState(() {
       _initialized = true;
       _enrolled = isEnrolled;
     });
-
-    // Gate the app on enrolment status (fails open).
-    if (isEnrolled) await _refreshParticipantStatus();
 
     // Check for app updates after UI is ready
     if (isEnrolled) {
@@ -252,28 +257,35 @@ class _AppInitializerState extends State<AppInitializer> with WidgetsBindingObse
   /// Check whether this participant is still actively enrolled. Fails OPEN —
   /// an unreadable status never locks anyone out.
   Future<void> _refreshParticipantStatus() async {
+    var status = ParticipantStatus.unknownActive;
     try {
       final pid = await _participantService.getParticipantId();
-      if (pid == null) return;
-      final status = await ParticipantStatusService().fetch(pid);
-      if (!mounted) return;
-      if (status.resolved && !status.isActive) {
-        // Stop the daily check-in reminders on the device — they are scheduled
-        // locally and repeat forever, so nothing else would ever cancel them.
-        try {
-          await _checkinNotificationCanceller();
-        } catch (e) {
-          print('[App] failed to cancel reminders: $e');
-        }
-        // Deliberately do NOT stop background sync. The blocking UI already
-        // prevents new capture, and any check-ins still queued on the device
-        // must be allowed to finish uploading — stopping sync here would
-        // strand exactly the data the sync fix was written to rescue.
-      }
-      setState(() => _status = status);
+      if (pid != null) status = await ParticipantStatusService().fetch(pid);
     } catch (e) {
       print('[App] status check failed: $e');
     }
+    if (!mounted) return;
+    if (status.resolved) {
+      // Lock BEFORE cancelling: any CheckinService.scheduleNotifications()
+      // still running (or started later) sees the lock and schedules nothing,
+      // so the cancel below cannot be undone by a late schedule.
+      CheckinService.remindersSuppressed = !status.isActive;
+    }
+    if (status.resolved && !status.isActive) {
+      // Stop the daily check-in reminders on the device — they are scheduled
+      // locally and repeat forever, so nothing else would ever cancel them.
+      try {
+        await _checkinNotificationCanceller();
+      } catch (e) {
+        print('[App] failed to cancel reminders: $e');
+      }
+      // Deliberately do NOT stop background sync. The blocking UI already
+      // prevents new capture, and any check-ins still queued on the device
+      // must be allowed to finish uploading — stopping sync here would
+      // strand exactly the data the sync fix was written to rescue.
+    }
+    if (!mounted) return;
+    setState(() => _status = status);
   }
 
   Future<void> _maybeRequestDrain() async {
@@ -412,9 +424,12 @@ class _AppInitializerState extends State<AppInitializer> with WidgetsBindingObse
   }
 
   Future<void> _onEnrolled() async {
-    // Re-initialize services after enrollment
+    // Re-initialize services after enrollment, then resolve status before the
+    // study UI appears: participants often enroll at the qualify interview
+    // with a start date weeks away.
     await _initializeServices();
-    setState(() => _enrolled = true);
+    await _refreshParticipantStatus();
+    if (mounted) setState(() => _enrolled = true);
   }
 
   /// Handle an enrollment deep link received while the app is running.
@@ -424,7 +439,8 @@ class _AppInitializerState extends State<AppInitializer> with WidgetsBindingObse
     final pid = await _enrollLinkService!.processUri(uri);
     if (pid != null && mounted) {
       await _initializeServices();
-      setState(() => _enrolled = true);
+      await _refreshParticipantStatus();
+      if (mounted) setState(() => _enrolled = true);
     }
   }
 
@@ -460,10 +476,19 @@ class _AppInitializerState extends State<AppInitializer> with WidgetsBindingObse
       return EnrollmentScreen(onEnrolled: _onEnrolled);
     }
 
+    // Status not resolved yet (every enrolled path awaits it before setting
+    // _enrolled, so this is a guard, not a state we expect to sit in): keep
+    // the splash rather than build the study UI and let it schedule reminders.
+    if (_status == null) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
     // Participation ended OR not started yet: block the study UI (no browsing,
     // no capture; the status refresh above already cancelled the reminders).
     // Crisis resources stay reachable.
-    if (_status != null && _status!.resolved && !_status!.isActive) {
+    if (_status!.resolved && !_status!.isActive) {
       return StudyInactiveScreen(
           reason: _status!.reason, startsOn: _status!.startsOn);
     }
