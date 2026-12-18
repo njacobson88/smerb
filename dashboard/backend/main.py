@@ -4645,35 +4645,39 @@ class UpdateUserRequest(BaseModel):
 @limiter.limit("30/minute")
 def get_nimh_recruitment_report(
     request: Request,
-    as_of: Optional[str] = Query(None, description="YYYY-MM-DD; default today (ET)"),
+    month: Optional[str] = Query(None, description="Calendar month YYYY-MM; default = month whose boundary is nearest today (ET)"),
     basis: str = Query("started", description="started | enrolled"),
     refresh: bool = Query(False, description="bypass the 10-minute REDCap cache"),
     user: dict = Depends(verify_admin_token),
 ):
     """NIMH Recruitment Milestone Report numbers (admin only, read-only).
 
-    Cumulative Total / Racial Minority / Hispanic counts from REDCap laid
-    against the RMR target schedule, plus a draft comment. See
-    nimh_recruitment.py for the counting rules; nothing is written anywhere.
+    Cumulative Total / Racial Minority / Hispanic counts from REDCap as of the
+    end of the chosen calendar month (or today while it is in progress), laid
+    against the RMR target schedule, plus a draft comment describing that
+    month. See nimh_recruitment.py for the counting rules; nothing is written.
     """
     import nimh_recruitment as nr
     from zoneinfo import ZoneInfo
 
     if basis not in nr.BASES:
         raise HTTPException(status_code=400, detail="basis must be 'started' or 'enrolled'")
-    if as_of:
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    if month:
         try:
-            as_of_date = date.fromisoformat(as_of)
+            nr.month_bounds(month)
         except ValueError:
-            raise HTTPException(status_code=400, detail="as_of must be YYYY-MM-DD")
+            raise HTTPException(status_code=400, detail="month must be YYYY-MM")
+        if month > today.strftime("%Y-%m"):
+            raise HTTPException(status_code=400, detail="month cannot be in the future")
     else:
-        as_of_date = datetime.now(ZoneInfo("America/New_York")).date()
+        month = nr.default_report_month(today)
     try:
         rows, fetched_at = nr.fetch_redcap_rows(force=refresh)
     except Exception as e:
         logger.error(f"NIMH recruitment report: REDCap read failed: {e}")
         raise HTTPException(status_code=502, detail="Could not read REDCap. Try again in a minute.")
-    return nr.build_report(rows, as_of_date, basis, fetched_at=fetched_at)
+    return nr.build_report(rows, month, today, basis, fetched_at=fetched_at)
 
 
 @app.get("/api/admin/users")

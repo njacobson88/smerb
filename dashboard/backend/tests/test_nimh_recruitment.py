@@ -117,8 +117,31 @@ class Counting(unittest.TestCase):
         self.assertIsNone(by["2027-02-01"]["actuals"])
         self.assertIsNone(by["2025-04-01"]["ratios"]["total"])  # zero target -> no ratio
 
+    def test_month_helpers(self):
+        self.assertEqual(nr.month_bounds("2026-12"), (date(2026, 12, 1), date(2026, 12, 31)))
+        self.assertEqual(nr.month_bounds("2027-02"), (date(2027, 2, 1), date(2027, 2, 28)))
+        with self.assertRaises(ValueError):
+            nr.month_bounds("2026-13")
+        # Nearest 1st decides: before the 16th -> previous month, from the 16th -> this month.
+        self.assertEqual(nr.default_report_month(date(2026, 12, 18)), "2026-12")
+        self.assertEqual(nr.default_report_month(date(2026, 12, 3)), "2026-11")
+        # 31-day month: Jan 16 is 15 days past Jan 1 and 16 before Feb 1 -> still December.
+        self.assertEqual(nr.default_report_month(date(2027, 1, 16)), "2026-12")
+        self.assertEqual(nr.default_report_month(date(2027, 1, 17)), "2027-01")
+
+    def test_report_for_a_completed_month_uses_month_end(self):
+        rep = nr.build_report(self.rows, "2026-11", date(2026, 12, 18), "started")
+        self.assertEqual(rep["asOf"], "2026-11-30")
+        self.assertFalse(rep["monthPartial"])
+        self.assertEqual(rep["monthNew"]["total"], 1)  # #3 started Nov 20
+        self.assertEqual(rep["pendingPeriod"], "2026-12-01")
+        self.assertEqual(rep["cumulative"]["total"], 3)
+
     def test_report_shape(self):
-        rep = nr.build_report(self.rows, date(2026, 12, 18), "started")
+        rep = nr.build_report(self.rows, "2026-12", date(2026, 12, 18), "started")
+        self.assertEqual(rep["asOf"], "2026-12-18")
+        self.assertTrue(rep["monthPartial"])
+        self.assertEqual(rep["monthNew"]["total"], 1)  # #4 started Dec 5
         self.assertEqual(rep["pendingPeriod"], "2027-01-01")
         self.assertEqual([e["key"] for e in rep["entryTable"]], ["total", "racial", "hispanic"])
         self.assertEqual(rep["entryTable"][0]["actual"], 4)
@@ -128,7 +151,7 @@ class Counting(unittest.TestCase):
                          ["2026-08", "2026-09", "2026-10", "2026-11", "2026-12"])
         self.assertTrue(rep["monthly"][-1]["partial"])
         with self.assertRaises(ValueError):
-            nr.build_report(self.rows, date(2026, 12, 18), "bogus")
+            nr.build_report(self.rows, "2026-12", date(2026, 12, 18), "bogus")
 
 
 class Comment(unittest.TestCase):
@@ -136,18 +159,23 @@ class Comment(unittest.TestCase):
         ps = nr.participants_from_rows(
             participant("1", "2026-09-10") + participant("2", "2026-12-02", race=(3,), hisp=(2,))
             + participant("3", "2027-01-11", interview="2026-12-10"))
-        text = nr.build_comment(ps, date(2026, 12, 18), "started")
-        self.assertIn("30 days ending December 18, 2026, 1 participant began participation", text)
+        text = nr.build_comment(ps, "2026-12", date(2026, 12, 18), "started")
+        self.assertIn("In December 2026 (through December 18, 2026), 1 participant began participation", text)
         self.assertIn("(1 racial minority, 1 Hispanic)", text)
         self.assertIn("1 enrolled participant is scheduled to begin in January 2027", text)
         self.assertIn("2 total, 1 racial minority, 1 Hispanic", text)
         self.assertIn("targets of 58, 19 and 13", text)
-        self.assertIn("below the", text)
+        self.assertIn("so far this month puts December on pace for about 2, below the", text)
         self.assertNotIn("declined", text)  # nobody unknown -> no parenthetical
+        # A completed month reads as a whole month, no projection.
+        done = nr.build_comment(ps, "2026-11", date(2026, 12, 18), "started")
+        self.assertIn("In November 2026, 0 participants began participation", done)
+        self.assertIn("November's 0 is below the", done)
+        self.assertNotIn("through", done)
 
     def test_unknown_parenthetical_only_when_needed(self):
         ps = nr.participants_from_rows(participant("1", "2026-09-10", race=(7,)))
-        text = nr.build_comment(ps, date(2026, 12, 18), "started")
+        text = nr.build_comment(ps, "2026-12", date(2026, 12, 18), "started")
         self.assertIn("1 participant declined to report race; counted in the total only", text)
         self.assertNotIn("ethnicity", text)
 

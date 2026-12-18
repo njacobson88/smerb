@@ -8,9 +8,21 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Loader2, AlertCircle, Copy, Check, RefreshCw, ClipboardList } from 'lucide-react';
 import { API_BASE_URL, authFetch } from './SocialScope';
 
-const todayIso = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const ym = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+const thisMonth = () => ym(new Date());
+
+// Same rule as the backend: the month whose boundary (a 1st) is nearest today.
+// Before the 16th that is this month's 1st -> report the completed previous
+// month; from the 16th on it is next month's 1st -> report this month to date.
+const defaultReportMonth = () => {
+  const now = new Date();
+  const first = new Date(now.getFullYear(), now.getMonth(), 1);
+  const nextFirst = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  const day = 24 * 3600 * 1000;
+  if ((now - first) / day < (nextFirst - now) / day) {
+    return ym(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+  }
+  return ym(now);
 };
 
 const fmtDate = (iso) => {
@@ -19,9 +31,9 @@ const fmtDate = (iso) => {
   return new Date(y, m - 1, d).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
 };
 
-const fmtMonth = (ym) => {
-  const [y, m] = ym.split('-').map(Number);
-  return new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+const fmtMonth = (value, style = 'short') => {
+  const [y, m] = value.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: style, year: 'numeric' });
 };
 
 const pct = (r) => (r === null || r === undefined ? '—' : `${Math.round(r * 100)}%`);
@@ -57,7 +69,7 @@ const CopyButton = ({ text, label = 'Copy' }) => {
 };
 
 const NimhRecruitmentReport = () => {
-  const [asOf, setAsOf] = useState(todayIso());
+  const [month, setMonth] = useState(defaultReportMonth());
   const [basis, setBasis] = useState('started');
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -68,7 +80,7 @@ const NimhRecruitmentReport = () => {
     setLoading(true);
     setError(null);
     try {
-      const params = new URLSearchParams({ as_of: asOf, basis });
+      const params = new URLSearchParams({ month, basis });
       if (refresh) params.set('refresh', 'true');
       const res = await authFetch(`${API_BASE_URL}/api/admin/reports/nimh-recruitment?${params}`);
       if (res.status === 403) {
@@ -87,7 +99,7 @@ const NimhRecruitmentReport = () => {
     } finally {
       setLoading(false);
     }
-  }, [asOf, basis]);
+  }, [month, basis]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -110,12 +122,13 @@ const NimhRecruitmentReport = () => {
           </div>
           <div className="flex flex-wrap items-end gap-3">
             <label className="text-sm text-gray-700">
-              <span className="block text-xs text-gray-500 mb-1">Counts as of</span>
+              <span className="block text-xs text-gray-500 mb-1">Report month</span>
               <input
-                type="date"
-                value={asOf}
-                max={todayIso()}
-                onChange={(e) => setAsOf(e.target.value)}
+                type="month"
+                value={month}
+                min="2026-08"
+                max={thisMonth()}
+                onChange={(e) => e.target.value && setMonth(e.target.value)}
                 className="border border-gray-300 rounded px-2 py-1 text-sm"
               />
             </label>
@@ -178,6 +191,8 @@ const NimhRecruitmentReport = () => {
               <CopyButton text={entryTsv} label="Copy table" />
             </div>
             <p className="text-sm text-gray-500 mb-3">
+              {fmtMonth(report.month, 'long')}{report.monthPartial ? ' to date' : ''}: {report.monthNew.total} new
+              ({report.monthNew.racial} racial minority, {report.monthNew.hispanic} Hispanic).
               Cumulative actuals as of {fmtDate(report.asOf)}
               {report.basis === 'started' ? ' (participants whose participation has started)' : ' (participants who completed the intake interview)'}.
               {report.scheduledFuture > 0 && (
@@ -229,7 +244,7 @@ const NimhRecruitmentReport = () => {
               className="w-full border border-gray-300 rounded p-3 text-sm text-gray-800"
             />
             <p className="text-xs text-gray-500 mt-2">
-              Generated from the past 30 days of REDCap data. Edit freely before pasting; it is not saved anywhere.
+              Describes {fmtMonth(report.month, 'long')}{report.monthPartial ? ' so far' : ''} from REDCap data. Edit freely before pasting; it is not saved anywhere.
             </p>
           </div>
 

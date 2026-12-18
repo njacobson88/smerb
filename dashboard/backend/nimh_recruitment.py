@@ -256,6 +256,25 @@ def months_between(a: date, b: date) -> int:
     return (b.year - a.year) * 12 + (b.month - a.month)
 
 
+def month_bounds(ym: str) -> tuple:
+    """(first day, last day) of a 'YYYY-MM' month."""
+    start = date.fromisoformat(f"{ym}-01")
+    nxt = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return start, nxt - timedelta(days=1)
+
+
+def default_report_month(today: date) -> str:
+    """The month whose boundary (a 1st) is nearest to today: before the 16th
+    that is this month's 1st, so the completed PREVIOUS month is reported;
+    from the 16th on it is next month's 1st, so the CURRENT month (to date)."""
+    this_first = today.replace(day=1)
+    next_first = (this_first.replace(day=28) + timedelta(days=4)).replace(day=1)
+    if (today - this_first).days < (next_first - today).days:
+        prev_last = this_first - timedelta(days=1)
+        return prev_last.strftime("%Y-%m")
+    return today.strftime("%Y-%m")
+
+
 # --------------------------------------------------------------------------
 # Comment
 # --------------------------------------------------------------------------
@@ -271,34 +290,37 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
-def build_comment(participants: List[Dict[str, Any]], as_of: date, basis: str,
-                  window_days: int = 30) -> str:
-    """A brief, factual paragraph for the RMR comment box describing the past
-    month and where the cumulative numbers stand against the pending period."""
-    since = as_of - timedelta(days=window_days)
+def build_comment(participants: List[Dict[str, Any]], month: str, today: date,
+                  basis: str) -> str:
+    """A brief, factual paragraph for the RMR comment box describing calendar
+    `month` (to date, if it is still in progress) and where the cumulative
+    numbers stand against the pending period."""
+    start, end = month_bounds(month)
+    as_of = min(end, today)
+    partial = as_of < end
+    since = start - timedelta(days=1)
     now = counts(participants, as_of, basis)
-    month = counts(participants, as_of, basis, since=since)
-    interviewed_month = counts(participants, as_of, "enrolled", since=since)
+    month_new = counts(participants, as_of, basis, since=since)
+    interviewed = counts(participants, as_of, "enrolled", since=since)
     pending = next_period(as_of)
     verb = "began participation" if basis == "started" else "enrolled"
+    month_name = start.strftime("%B %Y")
+    span = f"In {month_name} (through {_fmt_date(as_of)})" if partial else f"In {month_name}"
 
-    scheduled = [p for p in participants
-                 if p.get("start_date") and p["start_date"] > as_of]
-    parts = [
-        f"Recruitment opened {_fmt_date(date.fromisoformat(RECRUITMENT_OPENED))}. "
-        f"In the {window_days} days ending {_fmt_date(as_of)}, "
-        f"{_plural(month['total'], 'participant')} {verb} "
-        f"({month['racial']} racial minority, {month['hispanic']} Hispanic)"
-    ]
+    first = f"Recruitment opened {_fmt_date(date.fromisoformat(RECRUITMENT_OPENED))}. " \
+            f"{span}, {_plural(month_new['total'], 'participant')} {verb} " \
+            f"({month_new['racial']} racial minority, {month_new['hispanic']} Hispanic)"
     if basis == "started":
-        parts[0] += f" and {interviewed_month['total']} completed the intake interview"
-    parts[0] += "."
+        first += f" and {interviewed['total']} completed the intake interview"
+    parts = [first + "."]
+
+    scheduled = [p for p in participants if p.get("start_date") and p["start_date"] > as_of]
     if scheduled:
         months = sorted({(p["start_date"].year, p["start_date"].month) for p in scheduled})
         names = [date(y, m, 1).strftime("%B %Y") for y, m in months]
-        span = names[0] if len(names) == 1 else f"{names[0]} to {names[-1]}"
+        rng = names[0] if len(names) == 1 else f"{names[0]} to {names[-1]}"
         parts.append(f"{_plural(len(scheduled), 'enrolled participant')} "
-                     f"{'is' if len(scheduled) == 1 else 'are'} scheduled to begin in {span}.")
+                     f"{'is' if len(scheduled) == 1 else 'are'} scheduled to begin in {rng}.")
 
     if pending:
         t = next(r for r in TARGET_SCHEDULE if r[0] == pending)
@@ -312,17 +334,25 @@ def build_comment(participants: List[Dict[str, Any]], as_of: date, basis: str,
         final = TARGET_SCHEDULE[-1]
         remaining_months = max(1, months_between(as_of, date.fromisoformat(final[0])))
         need = (final[1] - now["total"]) / remaining_months
-        pace = month["total"] * 30 / window_days
-        rel = "above" if pace >= need else "below"
-        parts.append(
-            f"The past month's pace of about {round(pace)} per month is {rel} the "
-            f"{round(need)} per month needed to reach {final[1]} by {_fmt_date(date.fromisoformat(final[0]))}."
-        )
+        if partial:
+            elapsed = (as_of - start).days + 1
+            projected = month_new["total"] * ((end - start).days + 1) / elapsed
+            rel = "above" if projected >= need else "below"
+            parts.append(
+                f"{month_new['total']} so far this month puts {start.strftime('%B')} on pace for about "
+                f"{round(projected)}, {rel} the {round(need)} per month needed to reach {final[1]} "
+                f"by {_fmt_date(date.fromisoformat(final[0]))}."
+            )
+        else:
+            rel = "above" if month_new["total"] >= need else "below"
+            parts.append(
+                f"{start.strftime('%B')}'s {month_new['total']} is {rel} the {round(need)} per month "
+                f"needed to reach {final[1]} by {_fmt_date(date.fromisoformat(final[0]))}."
+            )
+
         def standing(cat: str, idx: int) -> str:
             r = _ratio(now[cat], t[idx])
-            if r is None:
-                return ""
-            return "ahead of" if r >= 1 else "behind"
+            return "" if r is None else ("ahead of" if r >= 1 else "behind")
         parts.append(
             f"Racial-minority recruitment is {standing('racial', 2)} its target and Hispanic "
             f"recruitment is {standing('hispanic', 3)} its target for this period."
@@ -356,12 +386,17 @@ def monthly_history(participants: List[Dict[str, Any]], as_of: date, basis: str)
     return out
 
 
-def build_report(rows: Iterable[Dict[str, Any]], as_of: date, basis: str = "started",
-                 fetched_at: Optional[str] = None) -> Dict[str, Any]:
+def build_report(rows: Iterable[Dict[str, Any]], month: str, today: date,
+                 basis: str = "started", fetched_at: Optional[str] = None) -> Dict[str, Any]:
+    """Report for calendar `month` ('YYYY-MM'): counts as of the end of that
+    month, or as of `today` while the month is still in progress."""
     if basis not in BASES:
         raise ValueError(f"basis must be one of {BASES}")
+    start, end = month_bounds(month)
+    as_of = min(end, today)
     participants = participants_from_rows(rows)
     pending = next_period(as_of)
+    month_new = counts(participants, as_of, basis, since=start - timedelta(days=1))
     now = counts(participants, as_of, basis)
     alt = counts(participants, as_of, "enrolled" if basis == "started" else "started")
     pending_targets = None
@@ -379,6 +414,9 @@ def build_report(rows: Iterable[Dict[str, Any]], as_of: date, basis: str = "star
                 "ratio": _ratio(now[c], pending_targets[c]),
             })
     return {
+        "month": month,
+        "monthPartial": as_of < end,
+        "monthNew": month_new,
         "asOf": as_of.isoformat(),
         "basis": basis,
         "fetchedAt": fetched_at,
@@ -393,7 +431,7 @@ def build_report(rows: Iterable[Dict[str, Any]], as_of: date, basis: str = "star
         "entryTable": entry_table,
         "periods": period_rows(participants, as_of, basis),
         "monthly": monthly_history(participants, as_of, basis),
-        "comment": build_comment(participants, as_of, basis),
+        "comment": build_comment(participants, month, today, basis),
         "definitions": {
             "started": "participation_start_date on or before the date",
             "enrolled": "intake interview (nda_interview_date, else consent date) on or before the date",
