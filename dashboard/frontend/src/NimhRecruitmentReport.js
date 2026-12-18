@@ -70,7 +70,7 @@ const CopyButton = ({ text, label = 'Copy' }) => {
 
 const NimhRecruitmentReport = () => {
   const [month, setMonth] = useState(defaultReportMonth());
-  const [basis, setBasis] = useState('started');
+  const [basis, setBasis] = useState('enrolled');
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -139,8 +139,8 @@ const NimhRecruitmentReport = () => {
                 onChange={(e) => setBasis(e.target.value)}
                 className="border border-gray-300 rounded px-2 py-1 text-sm"
               >
-                <option value="started">Participation start date (matches RMR entries)</option>
                 <option value="enrolled">Intake interview date</option>
+                <option value="started">Participation start date (basis of the 30/13/3 entered for 12/01/2026)</option>
               </select>
             </label>
             <button

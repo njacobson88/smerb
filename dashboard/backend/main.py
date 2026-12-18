@@ -4646,7 +4646,7 @@ class UpdateUserRequest(BaseModel):
 def get_nimh_recruitment_report(
     request: Request,
     month: Optional[str] = Query(None, description="Calendar month YYYY-MM; default = month whose boundary is nearest today (ET)"),
-    basis: str = Query("started", description="started | enrolled"),
+    basis: str = Query("enrolled", description="enrolled (intake interview date, default) | started (participation start date)"),
     refresh: bool = Query(False, description="bypass the 10-minute REDCap cache"),
     user: dict = Depends(verify_admin_token),
 ):

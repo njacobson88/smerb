@@ -11,11 +11,12 @@ month from December 2026 to a final 800 / 260 / 184 by 2029-04-01).
 
 Counting rules (PI, 2026-12-18):
   Enrolled          `subj_qualified` = 1 on the interview event, with an app id.
+  Basis "enrolled"  DEFAULT (PI, 2026-12-18): counted from the intake
+                    interview date (`nda_interview_date`, falling back to the
+                    consent date).
   Basis "started"   counted from `participation_start_date` (the RMR actual of
                     30 for 2026-12-01 matches this: 30 had started by Dec 1,
                     31 had completed the interview).
-  Basis "enrolled"  counted from the interview date (`nda_interview_date`,
-                    falling back to the consent date).
   Racial minority   any `participant_race` box other than White checked
                     (Indigenous American/Alaska Native, Asian, Black, Native
                     Hawaiian/Pacific Islander, Another race) - "more than one
@@ -387,7 +388,7 @@ def monthly_history(participants: List[Dict[str, Any]], as_of: date, basis: str)
 
 
 def build_report(rows: Iterable[Dict[str, Any]], month: str, today: date,
-                 basis: str = "started", fetched_at: Optional[str] = None) -> Dict[str, Any]:
+                 basis: str = "enrolled", fetched_at: Optional[str] = None) -> Dict[str, Any]:
     """Report for calendar `month` ('YYYY-MM'): counts as of the end of that
     month, or as of `today` while the month is still in progress."""
     if basis not in BASES:
