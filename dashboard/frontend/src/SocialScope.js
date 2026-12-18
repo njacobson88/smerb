@@ -7,6 +7,7 @@ import ParticipantDetailScreen from './ParticipantDetailScreen';
 import DayDetailScreen from './DayDetailScreen';
 import Login, { auth, signOut, onAuthStateChanged, getIdToken } from './Login';
 import UserManagement from './UserManagement';
+import NimhRecruitmentReport from './NimhRecruitmentReport';
 import InstallPage from './InstallPage';
 import RiskAssessmentScreen from './RiskAssessmentScreen';
 import SiTrendScreen from './SiTrendScreen';
@@ -88,6 +89,8 @@ const SocialScopeDashboard = () => {
   const [networkBlocked, setNetworkBlocked] = useState(false);
   const [environment, setEnvironment] = useState(null);
   const [activeTab, setActiveTab] = useState('overall');
+  // Sub-page inside the Users & Settings tab: 'users' | 'nimh'
+  const [usersSubTab, setUsersSubTab] = useState('users');
   const [selectedParticipant, setSelectedParticipant] = useState(null);
   const [selectedDate, setSelectedDate] = useState(null);
   const [participantList, setParticipantList] = useState([]);
@@ -268,7 +271,7 @@ const SocialScopeDashboard = () => {
                   : 'text-white hover:bg-white/20'
               }`}
             >
-              <Settings size={18} className="mr-2" /> Users
+              <Settings size={18} className="mr-2" /> Users & Settings
             </button>
             </div>
             {/* User info and logout */}
@@ -351,7 +354,25 @@ const SocialScopeDashboard = () => {
         )}
 
         {activeTab === 'users' && (
-          <UserManagement currentUser={user} />
+          <div>
+            <div className="flex space-x-2 mb-6 border-b border-gray-200">
+              {[['users', 'Users & alerts'], ['nimh', 'NIMH recruitment report']].map(([key, label]) => (
+                <button
+                  key={key}
+                  onClick={() => setUsersSubTab(key)}
+                  className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
+                    usersSubTab === key
+                      ? 'border-blue-600 text-blue-700'
+                      : 'border-transparent text-gray-500 hover:text-gray-700'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {usersSubTab === 'users' && <UserManagement currentUser={user} />}
+            {usersSubTab === 'nimh' && <NimhRecruitmentReport />}
+          </div>
         )}
       </main>
 
