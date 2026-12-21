@@ -30,32 +30,74 @@ import '../../storage/database/database.dart';
 class UploadStallDetector {
   UploadStallDetector({
     required DateTime startedAt,
-    this.stall = const Duration(seconds: 10),
+    this.stall = const Duration(seconds: 30),
     this.hardCap = const Duration(minutes: 3),
+    this.serverWait = const Duration(seconds: 60),
+    this.minBytesPerSecond = 1000,
   })  : _startedAt = startedAt,
         _lastProgressAt = startedAt;
 
+  /// Longest gap between two byte-count increases while the body is still
+  /// being handed to the network. Was 10 s (2026-11-24 → 2026-12-21): on a
+  /// slow uplink iOS reports the whole body as "sent" the moment it enters
+  /// the socket buffer, so no further increase is possible while the bytes
+  /// actually drain, and every page over ~140 KB was cancelled and retried
+  /// forever (359982605, 750302968; reproduced on a 64 kbps link).
   final Duration stall;
   final Duration hardCap;
+
+  /// Once every byte has been handed off, how long to wait for the server's
+  /// response before calling it stalled — at least [serverWait], or the time
+  /// the body needs at [minBytesPerSecond], whichever is longer.
+  final Duration serverWait;
+  final int minBytesPerSecond;
+
   final DateTime _startedAt;
   DateTime _lastProgressAt;
   int _bytes = 0;
+  int? _total;
   int get bytesTransferred => _bytes;
 
   /// Record a progress snapshot. Only a strictly higher byte count counts.
-  void progress(int bytesTransferred, DateTime now) {
+  void progress(int bytesTransferred, DateTime now, {int? totalBytes}) {
+    if (totalBytes != null && totalBytes > 0) _total = totalBytes;
     if (bytesTransferred > _bytes) {
       _bytes = bytesTransferred;
       _lastProgressAt = now;
     }
   }
 
+  bool get _allBytesHandedOff => _total != null && _bytes >= _total!;
+
+  /// Longest any single upload may run. [hardCap] (3 min) for an unknown or
+  /// small body; a body that needs longer at [minBytesPerSecond] gets that
+  /// long, up to [maxHardCap]. A 320 KB page on a 64 kbps link shared three
+  /// ways was still moving when the fixed 3-minute cap cut it (2026-12-21).
+  Duration get effectiveHardCap {
+    if (_total == null) return hardCap;
+    final needed = Duration(seconds: (_total! / minBytesPerSecond).ceil());
+    if (needed <= hardCap) return hardCap;
+    return needed > maxHardCap ? maxHardCap : needed;
+  }
+
+  static const Duration maxHardCap = Duration(minutes: 10);
+
   /// Non-null when the upload should be cancelled: the reason to report.
   String? stalledReason(DateTime now) {
-    if (now.difference(_startedAt) >= hardCap) {
-      return 'exceeded ${hardCap.inSeconds}s ($_bytes bytes sent)';
+    final cap = effectiveHardCap;
+    if (now.difference(_startedAt) >= cap) {
+      return 'exceeded ${cap.inSeconds}s ($_bytes bytes sent)';
     }
-    if (now.difference(_lastProgressAt) >= stall) {
+    final sinceProgress = now.difference(_lastProgressAt);
+    if (_allBytesHandedOff) {
+      final needed = Duration(seconds: (_total! / minBytesPerSecond).ceil());
+      final allow = needed > serverWait ? needed : serverWait;
+      if (sinceProgress >= allow) {
+        return 'no response for ${allow.inSeconds}s after all $_bytes bytes sent';
+      }
+      return null;
+    }
+    if (sinceProgress >= stall) {
       return 'no progress for ${stall.inSeconds}s ($_bytes bytes sent)';
     }
     return null;
@@ -65,7 +107,8 @@ class UploadStallDetector {
 /// Await [task] with the stall guard; cancels it and throws when stalled.
 Future<TaskSnapshot> awaitUploadWithStallGuard(UploadTask task, String what) async {
   final detector = UploadStallDetector(startedAt: DateTime.now());
-  final sub = task.snapshotEvents.listen((s) => detector.progress(s.bytesTransferred, DateTime.now()),
+  final sub = task.snapshotEvents.listen(
+      (s) => detector.progress(s.bytesTransferred, DateTime.now(), totalBytes: s.totalBytes),
       onError: (_) {});
   Timer? ticker;
   final stalled = Completer<String>();
@@ -750,10 +793,10 @@ class UploadService {
         print('[UploadService] Processing batch of ${unsyncedCaptures.length} HTML captures');
 
         int attempted = 0;
-        for (var i = 0; i < unsyncedCaptures.length; i += htmlUploadParallelism) {
+        for (var i = 0; i < unsyncedCaptures.length; i += _htmlParallelism) {
           if (budget != null && !budget.hasTime) break; // per-chunk: each upload can take up to 30 s
           final chunk = unsyncedCaptures.sublist(
-              i, math.min(i + htmlUploadParallelism, unsyncedCaptures.length));
+              i, math.min(i + _htmlParallelism, unsyncedCaptures.length));
           attempted += chunk.length;
           final results = await Future.wait(
               chunk.map((c) => _syncOneHtmlCapture(c, skip, retired)));
@@ -785,6 +828,13 @@ class UploadService {
 
   /// How many HTML uploads run concurrently within one chunk.
   static const int htmlUploadParallelism = 3;
+
+  /// Three uploads share the uplink. After the first stall in this process the
+  /// link is treated as slow and pages go one at a time: the same bytes per
+  /// second, but each page finishes three times sooner, so a page is marked
+  /// synced (and freed from the cache) every few seconds instead of three
+  /// every minute or none at all.
+  int _htmlParallelism = htmlUploadParallelism;
 
   /// Upload failures per capture id in this process (reset on restart, so a
   /// transient cause gets a fresh chance next launch).
@@ -1072,6 +1122,16 @@ class UploadService {
       _lastHtmlError = e.toString();
       final kind = classifyHtmlError(e);
       _htmlErrorKinds[kind] = (_htmlErrorKinds[kind] ?? 0) + 1;
+      if (kind == 'timeout') _htmlParallelism = 1;
+      // Persist the failure so this page sinks behind fresh ones in the queue
+      // (ordering: failure_count, captured_at). In-process counts reset on
+      // every relaunch, which is how three stuck pages blocked 6,000 newer
+      // ones for days. Nothing is ever given up on: the page stays on disk.
+      try {
+        await database.incrementHtmlCaptureFailure(capture.id);
+      } catch (dbErr) {
+        print('[UploadService] could not record HTML failure count: $dbErr');
+      }
       _lastHtmlFailedCaptures[capture.id] = capture.capturedAt;
       print('[UploadService] Failed to sync HTML capture ${capture.id} '
           '(attempt ${_htmlFailures[capture.id]}, $kind): $e');

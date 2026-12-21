@@ -1455,6 +1455,14 @@ class $HtmlCapturesTable extends HtmlCaptures
       defaultConstraints:
           GeneratedColumn.constraintIsAlways('CHECK ("synced" IN (0, 1))'),
       defaultValue: const Constant(false));
+  static const VerificationMeta _failureCountMeta =
+      const VerificationMeta('failureCount');
+  @override
+  late final GeneratedColumn<int> failureCount = GeneratedColumn<int>(
+      'failure_count', aliasedName, false,
+      type: DriftSqlType.int,
+      requiredDuringInsert: false,
+      defaultValue: const Constant(0));
   @override
   List<GeneratedColumn> get $columns => [
         id,
@@ -1467,7 +1475,8 @@ class $HtmlCapturesTable extends HtmlCaptures
         url,
         platform,
         capturedAt,
-        synced
+        synced,
+        failureCount
       ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -1542,6 +1551,12 @@ class $HtmlCapturesTable extends HtmlCaptures
       context.handle(_syncedMeta,
           synced.isAcceptableOrUnknown(data['synced']!, _syncedMeta));
     }
+    if (data.containsKey('failure_count')) {
+      context.handle(
+          _failureCountMeta,
+          failureCount.isAcceptableOrUnknown(
+              data['failure_count']!, _failureCountMeta));
+    }
     return context;
   }
 
@@ -1573,6 +1588,8 @@ class $HtmlCapturesTable extends HtmlCaptures
           .read(DriftSqlType.dateTime, data['${effectivePrefix}captured_at'])!,
       synced: attachedDatabase.typeMapping
           .read(DriftSqlType.bool, data['${effectivePrefix}synced'])!,
+      failureCount: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}failure_count'])!,
     );
   }
 
@@ -1594,6 +1611,10 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
   final String platform;
   final DateTime capturedAt;
   final bool synced;
+
+  /// Upload attempts that failed, across launches. Orders the unsent queue so
+  /// a page that keeps failing stops blocking newer ones (2026-12-21).
+  final int failureCount;
   const HtmlCapture(
       {required this.id,
       required this.eventId,
@@ -1605,7 +1626,8 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
       this.url,
       required this.platform,
       required this.capturedAt,
-      required this.synced});
+      required this.synced,
+      required this.failureCount});
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
     final map = <String, Expression>{};
@@ -1622,6 +1644,7 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
     map['platform'] = Variable<String>(platform);
     map['captured_at'] = Variable<DateTime>(capturedAt);
     map['synced'] = Variable<bool>(synced);
+    map['failure_count'] = Variable<int>(failureCount);
     return map;
   }
 
@@ -1638,6 +1661,7 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
       platform: Value(platform),
       capturedAt: Value(capturedAt),
       synced: Value(synced),
+      failureCount: Value(failureCount),
     );
   }
 
@@ -1656,6 +1680,7 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
       platform: serializer.fromJson<String>(json['platform']),
       capturedAt: serializer.fromJson<DateTime>(json['capturedAt']),
       synced: serializer.fromJson<bool>(json['synced']),
+      failureCount: serializer.fromJson<int>(json['failureCount']),
     );
   }
   @override
@@ -1673,6 +1698,7 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
       'platform': serializer.toJson<String>(platform),
       'capturedAt': serializer.toJson<DateTime>(capturedAt),
       'synced': serializer.toJson<bool>(synced),
+      'failureCount': serializer.toJson<int>(failureCount),
     };
   }
 
@@ -1687,7 +1713,8 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
           Value<String?> url = const Value.absent(),
           String? platform,
           DateTime? capturedAt,
-          bool? synced}) =>
+          bool? synced,
+          int? failureCount}) =>
       HtmlCapture(
         id: id ?? this.id,
         eventId: eventId ?? this.eventId,
@@ -1700,6 +1727,7 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
         platform: platform ?? this.platform,
         capturedAt: capturedAt ?? this.capturedAt,
         synced: synced ?? this.synced,
+        failureCount: failureCount ?? this.failureCount,
       );
   @override
   String toString() {
@@ -1714,14 +1742,26 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
           ..write('url: $url, ')
           ..write('platform: $platform, ')
           ..write('capturedAt: $capturedAt, ')
-          ..write('synced: $synced')
+          ..write('synced: $synced, ')
+          ..write('failureCount: $failureCount')
           ..write(')'))
         .toString();
   }
 
   @override
-  int get hashCode => Object.hash(id, eventId, participantId, sessionId,
-      htmlHash, filePath, charCount, url, platform, capturedAt, synced);
+  int get hashCode => Object.hash(
+      id,
+      eventId,
+      participantId,
+      sessionId,
+      htmlHash,
+      filePath,
+      charCount,
+      url,
+      platform,
+      capturedAt,
+      synced,
+      failureCount);
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -1736,7 +1776,8 @@ class HtmlCapture extends DataClass implements Insertable<HtmlCapture> {
           other.url == this.url &&
           other.platform == this.platform &&
           other.capturedAt == this.capturedAt &&
-          other.synced == this.synced);
+          other.synced == this.synced &&
+          other.failureCount == this.failureCount);
 }
 
 class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
@@ -1751,6 +1792,7 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
   final Value<String> platform;
   final Value<DateTime> capturedAt;
   final Value<bool> synced;
+  final Value<int> failureCount;
   final Value<int> rowid;
   const HtmlCapturesCompanion({
     this.id = const Value.absent(),
@@ -1764,6 +1806,7 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
     this.platform = const Value.absent(),
     this.capturedAt = const Value.absent(),
     this.synced = const Value.absent(),
+    this.failureCount = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   HtmlCapturesCompanion.insert({
@@ -1778,6 +1821,7 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
     required String platform,
     required DateTime capturedAt,
     this.synced = const Value.absent(),
+    this.failureCount = const Value.absent(),
     this.rowid = const Value.absent(),
   })  : id = Value(id),
         eventId = Value(eventId),
@@ -1799,6 +1843,7 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
     Expression<String>? platform,
     Expression<DateTime>? capturedAt,
     Expression<bool>? synced,
+    Expression<int>? failureCount,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -1813,6 +1858,7 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
       if (platform != null) 'platform': platform,
       if (capturedAt != null) 'captured_at': capturedAt,
       if (synced != null) 'synced': synced,
+      if (failureCount != null) 'failure_count': failureCount,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -1829,6 +1875,7 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
       Value<String>? platform,
       Value<DateTime>? capturedAt,
       Value<bool>? synced,
+      Value<int>? failureCount,
       Value<int>? rowid}) {
     return HtmlCapturesCompanion(
       id: id ?? this.id,
@@ -1842,6 +1889,7 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
       platform: platform ?? this.platform,
       capturedAt: capturedAt ?? this.capturedAt,
       synced: synced ?? this.synced,
+      failureCount: failureCount ?? this.failureCount,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -1882,6 +1930,9 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
     if (synced.present) {
       map['synced'] = Variable<bool>(synced.value);
     }
+    if (failureCount.present) {
+      map['failure_count'] = Variable<int>(failureCount.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -1902,6 +1953,7 @@ class HtmlCapturesCompanion extends UpdateCompanion<HtmlCapture> {
           ..write('platform: $platform, ')
           ..write('capturedAt: $capturedAt, ')
           ..write('synced: $synced, ')
+          ..write('failureCount: $failureCount, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();

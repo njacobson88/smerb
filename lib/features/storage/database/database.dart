@@ -56,6 +56,9 @@ class HtmlCaptures extends Table {
   TextColumn get platform => text()();
   DateTimeColumn get capturedAt => dateTime()();
   BoolColumn get synced => boolean().withDefault(const Constant(false))();
+  /// Upload attempts that failed, across launches. Orders the unsent queue so
+  /// a page that keeps failing stops blocking newer ones (2026-12-21).
+  IntColumn get failureCount => integer().withDefault(const Constant(0))();
 
   @override
   Set<Column> get primaryKey => {id};
@@ -138,7 +141,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTesting(super.executor);
 
   @override
-  int get schemaVersion => 7;
+  int get schemaVersion => 8;
 
   static const int maxSyncRetries = 5;
 
@@ -167,6 +170,9 @@ class AppDatabase extends _$AppDatabase {
       }
       if (from < 7) {
         await m.createTable(localSafetyAlerts);
+      }
+      if (from < 8) {
+        await m.addColumn(htmlCaptures, htmlCaptures.failureCount);
       }
     },
   );
@@ -578,7 +584,10 @@ class AppDatabase extends _$AppDatabase {
     final ids = excludeIds.take(900).toList();
     final query = select(htmlCaptures)
       ..where((h) => ids.isEmpty ? h.synced.equals(false) : (h.synced.equals(false) & h.id.isNotIn(ids)))
-      ..orderBy([(h) => OrderingTerm.asc(h.capturedAt)]);
+      // Least-failed first, then oldest: a page that keeps failing (slow link,
+      // oversized page) sinks behind fresh ones instead of heading the queue
+      // on every launch. Pages are never dropped; they just wait their turn.
+      ..orderBy([(h) => OrderingTerm.asc(h.failureCount), (h) => OrderingTerm.asc(h.capturedAt)]);
     if (limit != null) {
       query.limit(limit);
     }
@@ -625,6 +634,16 @@ class AppDatabase extends _$AppDatabase {
   }
 
   /// Mark HTML captures as synced
+  /// One more failed upload attempt for this capture (persisted; see
+  /// getUnsyncedHtmlCaptures ordering).
+  Future<void> incrementHtmlCaptureFailure(String captureId) async {
+    await customUpdate(
+      'UPDATE html_captures SET failure_count = failure_count + 1 WHERE id = ?',
+      variables: [Variable.withString(captureId)],
+      updates: {htmlCaptures},
+    );
+  }
+
   Future<int> markHtmlCapturesAsSynced(List<String> captureIds) {
     return (update(htmlCaptures)..where((h) => h.id.isIn(captureIds)))
         .write(const HtmlCapturesCompanion(synced: Value(true)));
