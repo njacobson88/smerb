@@ -2,7 +2,7 @@
   "name": "socialscope-functions",
   "description": "SocialScope Cloud Functions",
   "engines": {
-    "node": "20"
+    "node": "22"
   },
   "main": "index.js",
   "dependencies": {
