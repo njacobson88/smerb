@@ -15,6 +15,7 @@ from typing import Optional, List, Dict, Any, Tuple
 from ipaddress import ip_address, ip_network
 from network_gate import cors_headers_for, is_cors_preflight
 from firestore_paging import iter_pages
+from compliance_metrics import compliance_fields, aggregate as compliance_aggregate
 from collections import defaultdict
 from google.cloud.firestore_v1.base_query import FieldFilter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1708,8 +1709,9 @@ def _build_participant_cache_entry(p_info: dict, start_dt: datetime, end_dt: dat
     html_meta = daily_status.pop("_html", {})   # not a day; see compute_participant_stats
     # The participant page's day-by-day totals (see daily_summary.py). A
     # failure here must not cost the overview row.
+    summary_days = None
     try:
-        refresh_participant_summary_cache(pid)
+        summary_days = (refresh_participant_summary_cache(pid) or {}).get("days")
     except Exception as e:
         logger.warning(f"summary cache refresh failed for {pid}: {e}")
 
@@ -1718,6 +1720,14 @@ def _build_participant_cache_entry(p_info: dict, start_dt: datetime, end_dt: dat
     total_reddit = sum(d["reddit"] for d in daily_status.values())
     total_twitter = sum(d["twitter"] for d in daily_status.values())
     days_count = max(1, len(daily_status))
+    # Check-in compliance over every countable day of the window (study start
+    # through day 90, not after today), capped at EMA_PROMPTS_PER_DAY per day;
+    # plus the since-start figure from the per-day summary cache. See
+    # compliance_metrics.py (2026-12-21).
+    compliance = compliance_fields(
+        [{"date": d, **v} for d, v in daily_status.items()], study_start,
+        start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"), datetime.utcnow().date(),
+        config.EMA_PROMPTS_PER_DAY, all_days=summary_days)
 
     daily_list = []
     current = start_dt
@@ -1754,7 +1764,7 @@ def _build_participant_cache_entry(p_info: dict, start_dt: datetime, end_dt: dat
         "weeklyCheckins": total_checkins,
         "weeklyReddit": total_reddit,
         "weeklyTwitter": total_twitter,
-        "overallCompliance": min(100, int((total_checkins / (days_count * config.EMA_PROMPTS_PER_DAY)) * 100)) if days_count > 0 else 0,
+        **compliance,
         # Surfaces a dashboard warning when a device's local capture is
         # paused on a full cache (data-loss risk; usually a long offline gap).
         "captureDiskPaused": (p_info.get("data") or {}).get("captureDiskPaused", False),
@@ -2127,10 +2137,16 @@ def finish_overview_page(results: list, sort_by: str, sort_dir: str,
     # page: with more than 25 enrolled, the summary tiles computed client-side
     # from the page silently undercounted (2026-12-01).
     screenshots_total = sum(int(r.get("weeklyScreenshots") or 0) for r in real_results)
-    avg_compliance = (
-        round(sum(int(r.get("overallCompliance") or 0) for r in real_results) / len(real_results))
-        if real_results else 0
-    )
+    # Study-wide check-in compliance (compliance_metrics.py, 2026-12-21):
+    # pooled = all check-ins received / all check-ins expected over every
+    # countable participant-day in the window; mean = average of participant
+    # rates. Participants with nothing expected in the window (not started,
+    # past day 90, no start date) are left out of both. `avgCompliance` keeps
+    # its name for older clients but is now the pooled rate.
+    window_agg = compliance_aggregate(real_results)
+    study_agg = compliance_aggregate(real_results, expected_key="studyExpected",
+                                     completed_key="studyCompleted", rate_key="studyCompliance")
+    avg_compliance = window_agg["pooled"] if window_agg["pooled"] is not None else 0
     return {
         "participants": ordered[start_idx:end_idx],
         "test_participant_count": len(test_results),
@@ -2139,6 +2155,16 @@ def finish_overview_page(results: list, sort_by: str, sort_dir: str,
             "weeklyScreenshots": screenshots_total,
             "weeklyCheckins": sum(int(r.get("weeklyCheckins") or 0) for r in real_results),
             "avgCompliance": avg_compliance,
+            "compliance": {
+                "pooled": window_agg["pooled"], "mean": window_agg["mean"],
+                "participants": window_agg["participants"],
+                "expected": window_agg["expected"], "completed": window_agg["completed"],
+            },
+            "studyCompliance": {
+                "pooled": study_agg["pooled"], "mean": study_agg["mean"],
+                "participants": study_agg["participants"],
+                "expected": study_agg["expected"], "completed": study_agg["completed"],
+            },
             "participantsWithData": sum(1 for r in real_results if int(r.get("weeklyScreenshots") or 0) > 0),
         },
         "pagination": {
@@ -2249,6 +2275,13 @@ def get_overall_status(
                     is_active = study_phase(ref_date)["auto_active"] if ref_date else True
 
                 phase_info = study_phase(study_start) if study_start else None
+                # Window compliance over countable days; the since-start figure
+                # is carried from the hourly cache row (compliance_metrics.py).
+                compliance = {
+                    **compliance_fields(filtered_daily, study_start, start_date, end_date,
+                                        datetime.utcnow().date(), config.EMA_PROMPTS_PER_DAY),
+                    **{k: cached.get(k) for k in ("studyCompliance", "studyExpected", "studyCompleted")},
+                }
                 results.append({
                     "id": pid,
                     "study_start_date": study_start_str,
@@ -2266,7 +2299,7 @@ def get_overall_status(
                     "weeklyCheckins": total_checkins,
                     "weeklyReddit": total_reddit,
                     "weeklyTwitter": total_twitter,
-                    "overallCompliance": min(100, int((total_checkins / (days_count * config.EMA_PROMPTS_PER_DAY)) * 100)) if days_count > 0 else 0,
+                    **compliance,
                     "captureDiskPaused": p_data.get("captureDiskPaused", False),
                     "captureDiskUsageMb": p_data.get("captureDiskUsageMb"),
                     # HTML health fields are computed by the hourly cache row
@@ -2354,6 +2387,10 @@ def get_overall_status(
             else:
                 is_active = True  # Default to active if no start date
 
+            compliance = compliance_fields(
+                daily_list, study_start, start_date, end_date, datetime.utcnow().date(),
+                config.EMA_PROMPTS_PER_DAY,
+                all_days=(summary or {}).get("days") if summary else None)
             results.append({
                 "id": pid,
                 "study_start_date": study_start.strftime("%Y-%m-%d") if study_start else None,
@@ -2365,7 +2402,7 @@ def get_overall_status(
                 "weeklyCheckins": total_checkins,
                 "weeklyReddit": total_reddit,
                 "weeklyTwitter": total_twitter,
-                "overallCompliance": min(100, int((total_checkins / (days_count * config.EMA_PROMPTS_PER_DAY)) * 100)) if days_count > 0 else 0,
+                **compliance,
                 # Surfaces a dashboard warning when a device's local capture is
                 # paused on a full cache (data-loss risk; usually a long offline gap).
                 "captureDiskPaused": p_data.get("captureDiskPaused", False),

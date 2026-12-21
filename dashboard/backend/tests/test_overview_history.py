@@ -36,11 +36,17 @@ class TestFinishOverviewPage(unittest.TestCase):
         self.assertEqual(page2["summary"], page1["summary"])
 
     def test_summary_excludes_test_accounts(self):
-        rows = [_row("a", screenshots=10, compliance=40), _row("b", screenshots=0, compliance=60),
-                _row("t", screenshots=999, compliance=100, test=True)]
+        # 2026-12-21: avgCompliance is the POOLED rate over countable
+        # participant-days (compliance_metrics.aggregate); mean kept beside it.
+        rows = [{**_row("a", screenshots=10, compliance=40), "complianceExpected": 21, "complianceCompleted": 8},
+                {**_row("b", screenshots=0, compliance=60), "complianceExpected": 21, "complianceCompleted": 13},
+                {**_row("t", screenshots=999, compliance=100, test=True), "complianceExpected": 21, "complianceCompleted": 21}]
         out = self.f(rows, "compliance", "desc", 1, 25, {})
-        self.assertEqual(out["summary"], {"weeklyScreenshots": 10, "weeklyCheckins": 0,
-                                          "avgCompliance": 50, "participantsWithData": 1})
+        self.assertEqual(out["summary"], {
+            "weeklyScreenshots": 10, "weeklyCheckins": 0, "avgCompliance": 50,
+            "compliance": {"pooled": 50, "mean": 50, "participants": 2, "expected": 42, "completed": 21},
+            "studyCompliance": {"pooled": None, "mean": None, "participants": 0, "expected": 0, "completed": 0},
+            "participantsWithData": 1})
 
     def test_test_accounts_are_counted_separately_and_pinned_last(self):
         rows = [_row("b", compliance=10), _row("zz-test", compliance=99, test=True), _row("a", compliance=50)]

@@ -100,6 +100,16 @@ const PlatformIndicator = ({ platform, count, color }) => {
 
 // Compliance pill
 const CompliancePill = ({ value }) => {
+  // null = nothing expected in this window (not started yet, past day 90, or
+  // no start date) — shown as a dash, not as 0%.
+  if (value === null || value === undefined) {
+    return (
+      <div className="px-3 py-1 rounded-full text-gray-500 text-sm font-bold text-center bg-gray-100"
+           style={{ minWidth: '50px' }} title="No check-ins expected in this window (not in the study period)">
+        —
+      </div>
+    );
+  }
   const pct = Math.min(100, Math.max(0, value));
   let bg = COLORS.red;
   if (pct >= 80) bg = COLORS.green;
@@ -370,10 +380,14 @@ const OverallScreen = ({ goToParticipantView, goToDayView, setParticipantList, g
   // Test accounts are shown in the roster (pinned to the bottom) but must never
   // affect the study-wide figures.
   const realParticipants = participants.filter(p => !p.is_test_participant);
-  const pageAvgCompliance = realParticipants.length > 0
-    ? Math.round(realParticipants.reduce((sum, p) => sum + (p.overallCompliance || 0), 0) / realParticipants.length)
-    : 0;
-  const avgCompliance = summary ? summary.avgCompliance : pageAvgCompliance;
+  // Fallback when the summary is missing: pooled over this page's rows.
+  const pageRows = realParticipants.filter(p => (p.complianceExpected || 0) > 0);
+  const pageExpected = pageRows.reduce((sum, p) => sum + (p.complianceExpected || 0), 0);
+  const pageCompleted = pageRows.reduce((sum, p) => sum + (p.complianceCompleted || 0), 0);
+  const pageAvgCompliance = pageExpected > 0 ? Math.round((100 * pageCompleted) / pageExpected) : 0;
+  const avgCompliance = summary ? (summary.avgCompliance ?? 0) : pageAvgCompliance;
+  const windowCompliance = summary?.compliance || null;   // { pooled, mean, participants, expected, completed }
+  const studyCompliance = summary?.studyCompliance || null;
   const weekScreenshots = summary
     ? summary.weeklyScreenshots
     : realParticipants.reduce((sum, p) => sum + (p.weeklyScreenshots || 0), 0);
@@ -450,13 +464,24 @@ const OverallScreen = ({ goToParticipantView, goToDayView, setParticipantList, g
           )}
         </div>
         <div className="bg-white rounded-lg shadow p-4">
-          <div className="text-sm text-gray-500">
-            Average Check-in Compliance
+          <div className="text-sm text-gray-500"
+               title="Check-ins received divided by check-ins expected (3 per day) over every day of this window that falls inside a participant's study period: from their start date through day 90, not after today. Quiet days count; days before the start do not. Participants with no expected check-ins this window are left out. 'mean' is the average of the per-participant rates.">
+            Check-in Compliance, this window
             {testCount > 0 && <span className="text-xs text-gray-400"> (real participants only)</span>}
           </div>
           <div className="text-2xl font-bold" style={{ color: avgCompliance >= 80 ? COLORS.green : avgCompliance >= 50 ? COLORS.orange : COLORS.red }}>
             {avgCompliance}%
           </div>
+          {windowCompliance && (
+            <div className="text-xs text-gray-500 mt-1">
+              {windowCompliance.completed} of {windowCompliance.expected} expected · mean {windowCompliance.mean ?? '—'}% · {windowCompliance.participants} in study period
+            </div>
+          )}
+          {studyCompliance && studyCompliance.pooled !== null && studyCompliance.pooled !== undefined && (
+            <div className="text-xs text-gray-600 mt-1" title="Same rule, from each participant's start date through today (or day 90).">
+              Since study start: <span className="font-semibold">{studyCompliance.pooled}%</span> · mean {studyCompliance.mean ?? '—'}% · {studyCompliance.participants} participants
+            </div>
+          )}
         </div>
         <div className="bg-white rounded-lg shadow p-4">
           <div className="text-sm text-gray-500">Week Screenshots</div>
