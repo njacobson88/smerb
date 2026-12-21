@@ -8,6 +8,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift/drift.dart' show Value;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../../../core/config/environment_config.dart';
 import '../../storage/database/database.dart';
@@ -773,6 +774,7 @@ class UploadService {
     }
 
     _isSyncingHtml = true;
+    await _loadSlowLinkHint();
     int totalSynced = 0;
     // Captures that failed repeatedly this process are left out of every
     // batch: one poison file must never block everything captured after it.
@@ -835,6 +837,35 @@ class UploadService {
   /// synced (and freed from the cache) every few seconds instead of three
   /// every minute or none at all.
   int _htmlParallelism = htmlUploadParallelism;
+
+  /// Persisted across launches: a stall marks the link slow for 24 h, so the
+  /// next launch does not spend its first cycle on three parallel uploads
+  /// that share the pipe and all time out (seen 2026-12-21 at 64 kbps).
+  static const String slowLinkUntilKey = 'html_slow_link_until_ms';
+  static const Duration slowLinkMemory = Duration(hours: 24);
+  bool _slowLinkLoaded = false;
+
+  Future<void> _loadSlowLinkHint() async {
+    if (_slowLinkLoaded) return;
+    _slowLinkLoaded = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final until = prefs.getInt(slowLinkUntilKey) ?? 0;
+      if (DateTime.now().millisecondsSinceEpoch < until) {
+        _htmlParallelism = 1;
+        print('[UploadService] Slow link remembered — HTML uploads one at a time');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _rememberSlowLink() async {
+    _htmlParallelism = 1;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(slowLinkUntilKey,
+          DateTime.now().add(slowLinkMemory).millisecondsSinceEpoch);
+    } catch (_) {}
+  }
 
   /// Upload failures per capture id in this process (reset on restart, so a
   /// transient cause gets a fresh chance next launch).
@@ -1122,7 +1153,7 @@ class UploadService {
       _lastHtmlError = e.toString();
       final kind = classifyHtmlError(e);
       _htmlErrorKinds[kind] = (_htmlErrorKinds[kind] ?? 0) + 1;
-      if (kind == 'timeout') _htmlParallelism = 1;
+      if (kind == 'timeout') await _rememberSlowLink();
       // Persist the failure so this page sinks behind fresh ones in the queue
       // (ordering: failure_count, captured_at). In-process counts reset on
       // every relaunch, which is how three stuck pages blocked 6,000 newer
