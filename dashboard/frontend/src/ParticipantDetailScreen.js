@@ -317,6 +317,17 @@ const ParticipantDetailScreen = ({
   // link. Sent by email only (carriers filter sign-in links over SMS); the
   // returned URL is shown so a researcher can also copy/send it manually.
   // deliver=true emails it to `email`; deliver=false just reveals it.
+  // 2026-12-23: the previous link now stays valid for 24 h after a resend
+  // (backend enrollment_grace), so a second email no longer strands a
+  // participant who taps the first one. The button still holds for a minute
+  // after a send so a slow inbox is not answered with a third link.
+  const [enrollSentAt, setEnrollSentAt] = useState(null);
+  const [enrollHold, setEnrollHold] = useState(0);
+  useEffect(() => {
+    if (enrollHold <= 0) return undefined;
+    const t = setTimeout(() => setEnrollHold((h) => h - 1), 1000);
+    return () => clearTimeout(t);
+  }, [enrollHold]);
   const sendEnrollmentLink = async ({ email, deliver }) => {
     setEnrollSending(true); setDistError(null); setDistSuccess(null);
     try {
@@ -328,15 +339,17 @@ const ParticipantDetailScreen = ({
       if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.detail || 'Failed to issue link'); }
       const data = await res.json();
       setEnrollLink(data.url || null);
+      setEnrollSentAt(new Date());
+      setEnrollHold(60);
       if (deliver) {
         if (data.sent?.email) {
-          setDistSuccess(`Sign-in link emailed to ${data.emailedTo}. The link below is now the active one — copy it if you need to send it another way.`);
+          setDistSuccess(`Sign-in link emailed to ${data.emailedTo}. Any link sent in the last 24 hours still works, so the participant can use whichever email arrives first.`);
         } else {
           const errs = (data.sent?.errors || []).join('; ');
           setDistError(`Link generated but not emailed${errs ? ': ' + errs : ''}. Copy the link below to send it manually.`);
         }
       } else {
-        setDistSuccess('Sign-in link generated. Copy it below to send to the participant. This is now the active link — any previous link stops working.');
+        setDistSuccess('Sign-in link generated. Copy it below to send to the participant. A link issued in the last 24 hours still works too.');
       }
     } catch (e) { setDistError(e.message); } finally { setEnrollSending(false); }
   };
@@ -863,8 +876,15 @@ const ParticipantDetailScreen = ({
                 <div className="text-xs text-gray-500 mb-2">
                   Per-participant link to sign in to the app. Sent by email (not SMS — carriers
                   filter sign-in links). Defaults to the on-file email; you can send to another
-                  address. Issuing a link replaces any previous one.
+                  address. A new link replaces the old one, but the old one keeps working for
+                  24 hours, so a participant can tap whichever email arrives first.
                 </div>
+                {enrollSentAt && (
+                  <div className="text-xs text-emerald-700 mb-2">
+                    Link sent at {enrollSentAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.
+                    {enrollHold > 0 ? ` Give the email a moment to arrive (${enrollHold}s).` : ''}
+                  </div>
+                )}
                 <div className="flex gap-2 items-center mb-2">
                   <input
                     type="email"
@@ -875,7 +895,7 @@ const ParticipantDetailScreen = ({
                   />
                   <button
                     onClick={() => sendEnrollmentLink({ email: enrollLinkEmail, deliver: true })}
-                    disabled={enrollSending || !enrollLinkEmail}
+                    disabled={enrollSending || enrollHold > 0 || !enrollLinkEmail}
                     title="Email the sign-in link to this address"
                     className="px-3 py-1.5 text-sm bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap"
                   >
@@ -883,7 +903,7 @@ const ParticipantDetailScreen = ({
                   </button>
                   <button
                     onClick={() => sendEnrollmentLink({ email: null, deliver: false })}
-                    disabled={enrollSending}
+                    disabled={enrollSending || enrollHold > 0}
                     title="Generate the link without emailing — copy it to send manually"
                     className="px-3 py-1.5 text-sm bg-gray-600 text-white rounded hover:bg-gray-700 disabled:opacity-50 whitespace-nowrap"
                   >

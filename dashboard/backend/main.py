@@ -16,6 +16,7 @@ from ipaddress import ip_address, ip_network
 from network_gate import cors_headers_for, is_cors_preflight
 from firestore_paging import iter_pages
 from compliance_metrics import compliance_fields, aggregate as compliance_aggregate
+import enrollment_grace
 from collections import defaultdict
 from google.cloud.firestore_v1.base_query import FieldFilter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1043,8 +1044,19 @@ def _store_enrollment_hash(participant_id: str, secret_hash: str):
     """Persist the secret hash on whichever participant record exists. Stored on
     valid_participants (the pre-enrollment authority) when present, and on
     participants/{id} (merge) so the token endpoint can read it either way. The
-    hash is one-way over a ~190-bit secret, so storing it is safe."""
-    payload = {"enrollmentSecretHash": secret_hash, "enrollmentSecretUpdatedAt": datetime.utcnow()}
+    hash is one-way over a ~190-bit secret, so storing it is safe.
+
+    The hash it replaces is kept as `enrollmentSecretHashPrev` for
+    enrollment_grace.GRACE_HOURS, so an email sent a few minutes earlier still
+    signs the participant in (see enrollment_grace.py, 2026-12-23)."""
+    now = datetime.utcnow()
+    existing = None
+    for col_name in ("participants", "valid_participants"):
+        snap = db.collection(config.col(col_name)).document(participant_id).get()
+        if snap.exists and (snap.to_dict() or {}).get(enrollment_grace.CURRENT_KEY):
+            existing = snap.to_dict()
+            break
+    payload = enrollment_grace.rotation_payload(existing, secret_hash, now)
     wrote = False
     vp_ref = db.collection(config.col("valid_participants")).document(participant_id)
     if vp_ref.get().exists:
@@ -1056,14 +1068,16 @@ def _store_enrollment_hash(participant_id: str, secret_hash: str):
     return wrote
 
 
-def _read_enrollment_hash(participant_id: str):
+def _read_enrollment_hashes(participant_id: str) -> list:
+    """Hashes a presented link may match: the current secret and, within the
+    grace window, the one it replaced (enrollment_grace.candidate_hashes)."""
     for col_name in ("participants", "valid_participants"):
         doc = db.collection(config.col(col_name)).document(participant_id).get()
         if doc.exists:
-            h = doc.to_dict().get("enrollmentSecretHash")
-            if h:
-                return h
-    return None
+            hashes = enrollment_grace.candidate_hashes(doc.to_dict(), datetime.utcnow())
+            if hashes:
+                return hashes
+    return []
 
 
 class EnrollmentSendRequest(BaseModel):
@@ -1147,9 +1161,11 @@ async def enrollment_token(request: Request):
     if not participant_id or not secret:
         raise HTTPException(status_code=400, detail="participantId and secret required")
 
-    stored_hash = _read_enrollment_hash(participant_id)
-    if not stored_hash or not verify_secret(secret, stored_hash):
+    stored_hashes = _read_enrollment_hashes(participant_id)
+    if not stored_hashes or not any(verify_secret(secret, h) for h in stored_hashes):
         # Same generic error whether the participant or the secret is wrong.
+        logger.info(f"[Enrollment] Link refused for {participant_id} "
+                    f"({len(stored_hashes)} valid secret(s) on record)")
         raise HTTPException(status_code=401, detail="Invalid enrollment link")
 
     try:

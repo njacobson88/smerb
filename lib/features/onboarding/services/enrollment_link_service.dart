@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
@@ -14,6 +15,13 @@ import 'participant_service.dart';
 /// Additive and non-fatal: any failure returns false and leaves the app on the
 /// normal (manual) enrollment screen. It never throws into app startup.
 class EnrollmentLinkService {
+  /// Why the last sign-in link failed, in participant-facing words, or null.
+  /// The enrollment screen shows it: a refused link used to look exactly like
+  /// a link that had not arrived yet ("waiting for your sign-in link…"), so
+  /// participants restarted their phones instead of asking for a new link
+  /// (130389330, 2026-12-22).
+  static final ValueNotifier<String?> lastFailure = ValueNotifier<String?>(null);
+
   EnrollmentLinkService({required this.participantService, http.Client? client})
       : _client = client ?? http.Client();
 
@@ -50,8 +58,14 @@ class EnrollmentLinkService {
           .timeout(const Duration(seconds: 20));
       if (resp.statusCode != 200) {
         print('[EnrollLink] Token exchange failed: ${resp.statusCode} ${resp.body}');
+        lastFailure.value = resp.statusCode == 401
+            ? 'This sign-in link is no longer valid. Please ask your study coordinator '
+                'to send a new one and open the newest email.'
+            : 'Signing in did not work (error ${resp.statusCode}). Please try the link '
+                'again in a moment, or ask your study coordinator for a new one.';
         return null;
       }
+      lastFailure.value = null;
       final token = (jsonDecode(resp.body) as Map<String, dynamic>)['token'] as String?;
       if (token == null || token.isEmpty) {
         print('[EnrollLink] No token in response');

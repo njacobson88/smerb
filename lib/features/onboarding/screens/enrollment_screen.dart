@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../services/enrollment_link_service.dart';
 import '../../sync/services/upload_service.dart';
 
 class EnrollmentScreen extends StatefulWidget {
@@ -186,23 +187,49 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
                   const SizedBox(height: 16),
                 ],
 
-                // Waiting for the participant to open their sign-in link.
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const SizedBox(
-                      height: 16,
-                      width: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                    const SizedBox(width: 12),
-                    Text(
-                      'Waiting for your sign-in link…',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: Colors.grey[600],
+                // A refused link (expired, replaced, or a server error) must not
+                // look like a link that has not arrived yet.
+                ValueListenableBuilder<String?>(
+                  valueListenable: EnrollmentLinkService.lastFailure,
+                  builder: (context, failure, _) {
+                    if (failure == null) {
+                      return Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const SizedBox(
+                            height: 16,
+                            width: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: 12),
+                          Text(
+                            'Waiting for your sign-in link…',
+                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                              color: Colors.grey[600],
+                            ),
+                          ),
+                        ],
+                      );
+                    }
+                    return Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.orange[50],
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.orange[200]!),
                       ),
-                    ),
-                  ],
+                      child: Row(
+                        children: [
+                          Icon(Icons.link_off, color: Colors.orange[800]),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(failure,
+                                style: TextStyle(color: Colors.orange[900])),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
                 ),
                 const SizedBox(height: 24),
 
